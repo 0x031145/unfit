@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""unfit - verify and unpack FitGirl repacks on Linux and macOS.
+"""unfit - verify and unpack FitGirl and DODI repacks on Linux and macOS.
 
 FitGirl ``.bin`` volumes are produced by FitGirl's own modified FreeArc
 (``unarc.dll`` shipped inside ``setup.exe``), so stock ``unarc`` cannot read
@@ -7,7 +7,8 @@ them.  This script drives ``fitgirl-extractor.exe`` (which calls that DLL under
 Wine), and adds the checks that matter on POSIX systems: hash verification of
 the ``.bin`` volumes, path and disk-space validation, a persistent Wine
 prefix, and a post-extraction pass that repairs files the installer would have
-moved.
+moved.  DODI ``.doi`` volumes are FreeArc archives as well; they carry no
+checksum list and are handed to the extractor through ``.bin`` links.
 """
 
 from __future__ import annotations
@@ -34,7 +35,7 @@ import urllib.error
 import urllib.request
 import zlib
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import NamedTuple, TextIO
@@ -100,6 +101,9 @@ REDRAW_INTERVAL = 0.2
 HASH_WORKERS = min(8, os.cpu_count() or 1)
 
 SELECTIVE_PREFIX = "fg-selective"
+FITGIRL_VOLUME_GLOB = "fg-*.bin"
+DODI_VOLUME_SUFFIX = ".doi"
+EXTRACTOR_VOLUME_SUFFIX = ".bin"
 MANIFEST_TAG = re.compile(r"\s*\[[^\]]*\]\s*$")
 LIST_TOTAL = re.compile(r"(\d+) files?, (\d+) MB unpacked", re.IGNORECASE)
 MANIFEST_DIGEST = re.compile(r"[0-9a-fA-F]{32}")
@@ -116,12 +120,16 @@ class UnfitError(Exception):
 
 @dataclasses.dataclass(frozen=True)
 class PackFiles:
-    """Files that make up one FitGirl repack."""
+    """Files that make up one repack.
+
+    ``volumes_manifest`` is None for packs that ship no volume checksums
+    (DODI).
+    """
 
     pack_dir: Path
     setup: Path
-    bins: tuple[Path, ...]
-    bins_manifest: Path
+    volumes: tuple[Path, ...]
+    volumes_manifest: Path | None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -332,11 +340,14 @@ def find_setup(pack_dir: Path) -> Path:
     for entry in sorted(pack_dir.iterdir()):
         if entry.name.lower() == "setup.exe" and entry.is_file():
             return entry
-    raise UnfitError(f"no setup.exe in {pack_dir} - is this a FitGirl repack?")
+    raise UnfitError(f"no setup.exe in {pack_dir} - is this a FitGirl or DODI repack?")
 
 
 def find_pack_files(pack_dir: Path) -> PackFiles:
-    """Locate ``setup.exe``, the ``fg-*.bin`` volumes and the MD5 manifest.
+    """Locate ``setup.exe``, the volumes and, for FitGirl, the MD5 manifest.
+
+    FitGirl volumes are ``fg-*.bin`` and come with ``MD5/*.md5``. DODI
+    volumes are ``*.doi`` and ship no checksums.
 
     Args:
         pack_dir: The repack folder.
@@ -345,16 +356,82 @@ def find_pack_files(pack_dir: Path) -> PackFiles:
         The files that make up the repack.
 
     Raises:
-        UnfitError: If the folder is not a recognisable FitGirl repack.
+        UnfitError: If the folder is not a recognisable FitGirl or DODI repack.
     """
     setup = find_setup(pack_dir)
-    bins = tuple(sorted(path for path in pack_dir.glob("fg-*.bin") if path.is_file()))
-    if not bins:
-        raise UnfitError(f"no fg-*.bin volumes in {pack_dir}")
-    manifests = sorted((pack_dir / "MD5").glob("*.md5"))
-    if not manifests:
-        raise UnfitError(f"no MD5/*.md5 manifest in {pack_dir}")
-    return PackFiles(pack_dir, setup, bins, manifests[0])
+    bins = tuple(
+        sorted(path for path in pack_dir.glob(FITGIRL_VOLUME_GLOB) if path.is_file())
+    )
+    if bins:
+        manifests = sorted((pack_dir / "MD5").glob("*.md5"))
+        if not manifests:
+            raise UnfitError(f"no MD5/*.md5 manifest in {pack_dir}")
+        return PackFiles(pack_dir, setup, bins, manifests[0])
+    dodi = tuple(
+        sorted(
+            path
+            for path in pack_dir.iterdir()
+            if path.suffix.lower() == DODI_VOLUME_SUFFIX and path.is_file()
+        )
+    )
+    if dodi:
+        return PackFiles(pack_dir, setup, dodi, None)
+    raise UnfitError(
+        f"no {FITGIRL_VOLUME_GLOB} or *{DODI_VOLUME_SUFFIX} volumes in {pack_dir}"
+    )
+
+
+def extractor_dir(pack: PackFiles) -> Path:
+    """Folder the extractor will read: the pack, or a staging folder.
+
+    ``fitgirl-extractor`` only picks up ``*.bin`` archives, so a pack with
+    other volume names is linked into a per-process folder under the state
+    folder (see :func:`extractor_source`).
+
+    Args:
+        pack: The repack.
+
+    Returns:
+        The folder to pass to the extractor.
+    """
+    if all(volume.suffix.lower() == EXTRACTOR_VOLUME_SUFFIX for volume in pack.volumes):
+        return pack.pack_dir
+    return STATE_DIR / "staging" / str(os.getpid())
+
+
+@contextlib.contextmanager
+def extractor_source(pack: PackFiles) -> Iterator[Path]:
+    """Yield the folder to hand ``fitgirl-extractor``.
+
+    The extractor only picks up ``*.bin`` archives. DODI ``.doi`` volumes are
+    the same FreeArc format, so they are linked into a staging folder with a
+    ``.bin`` name, next to a ``setup.exe`` link; the folder is removed
+    afterwards. Packs whose volumes are already ``.bin`` are used in place.
+
+    Args:
+        pack: The repack.
+
+    Yields:
+        The pack folder, or the staging folder.
+
+    Raises:
+        UnfitError: When the staging folder cannot be prepared.
+    """
+    staging = extractor_dir(pack)
+    if staging == pack.pack_dir:
+        yield staging
+        return
+    if not remove_tree(staging):
+        raise UnfitError(f"cannot clear {staging}")
+    staging.mkdir(parents=True)
+    try:
+        (staging / "setup.exe").symlink_to(pack.setup)
+        for volume in pack.volumes:
+            link = staging / volume.with_suffix(EXTRACTOR_VOLUME_SUFFIX).name
+            link.symlink_to(volume)
+        yield staging
+    finally:
+        remove_tree(staging)
 
 
 def is_selective(relative_path: str) -> bool:
@@ -998,8 +1075,16 @@ def verify_bins(pack: PackFiles, bar: ProgressBar) -> VerifyReport:
 
     Returns:
         Which volumes matched, differed or were missing.
+
+    Raises:
+        UnfitError: When the pack ships no volume checksums.
     """
-    manifest = read_md5_manifest(pack.bins_manifest)
+    if pack.volumes_manifest is None:
+        raise UnfitError(
+            f"{pack.pack_dir.name} ships no volume checksums (DODI packs have "
+            "none); nothing to check"
+        )
+    manifest = read_md5_manifest(pack.volumes_manifest)
     report = verify_against_manifest(pack.pack_dir, manifest, bar)
     for relative in report.ok:
         print(f"  {relative}: ok")
@@ -2784,6 +2869,32 @@ def run_check(pack: PackFiles, bar: ProgressBar) -> int:
     return 1 if report.bad or required_missing(report) else 0
 
 
+def print_dry_run(pack: PackFiles, tools: Toolchain, dest: Path) -> None:
+    """Describe what an extraction run would do, without doing it.
+
+    Args:
+        pack: The repack.
+        tools: Wine and the extractor.
+        dest: Destination folder.
+    """
+    source = extractor_dir(pack)
+    command = build_extract_command(
+        tools, source, dest, ExtractFlags(skip_bin_check=True, skip_verify=True)
+    )
+    if pack.volumes_manifest is None:
+        print(f"would not verify {len(pack.volumes)} volume(s): no checksums")
+    else:
+        print(
+            f"would verify {len(pack.volumes)} volume(s) "
+            f"against {pack.volumes_manifest}"
+        )
+    if source != pack.pack_dir:
+        print(f"would link the volumes as *{EXTRACTOR_VOLUME_SUFFIX} in {source}")
+    print(f"would run: {shlex.join(command)}")
+    if dest.exists() and any(dest.iterdir()):
+        print("note: destination is not empty, a real run needs --overwrite")
+
+
 def run_list(
     pack: PackFiles, tools: Toolchain, log_path: Path, *, verbose: bool, echo: bool
 ) -> int:
@@ -2800,8 +2911,9 @@ def run_list(
         The extractor's exit code.
     """
     flags = ExtractFlags(list_only=True, verbose=verbose)
-    command = build_extract_command(tools, pack.pack_dir, None, flags)
-    return run_streaming(command, log_path, echo=echo)
+    with extractor_source(pack) as source:
+        command = build_extract_command(tools, source, None, flags)
+        return run_streaming(command, log_path, echo=echo)
 
 
 # --- installer tools shipped in a volume --------------------------------------
@@ -2946,9 +3058,13 @@ def remove_tool_dirs(dest: Path, tool_dirs: Sequence[Path]) -> None:
 
 @dataclasses.dataclass(frozen=True)
 class ExtractSession:
-    """Everything one extraction run needs once the unpacked size is known."""
+    """Everything one extraction run needs once the unpacked size is known.
 
-    pack: PackFiles
+    ``source`` is the folder handed to the extractor (see
+    :func:`extractor_source`).
+    """
+
+    source: Path
     tools: Toolchain
     options: RunOptions
     progress: ProgressTarget
@@ -2971,9 +3087,7 @@ class ExtractSession:
             only=only,
         )
         tools = dataclasses.replace(self.tools, extractor=extractor)
-        command = build_extract_command(
-            tools, self.pack.pack_dir, self.options.dest, flags
-        )
+        command = build_extract_command(tools, self.source, self.options.dest, flags)
         return run_streaming(
             command,
             self.options.log_path,
@@ -3027,7 +3141,7 @@ def retry_with_tools(
 
 
 def check_volumes(pack: PackFiles, bar: ProgressBar) -> None:
-    """Verify the ``.bin`` volumes before unpacking.
+    """Verify the volumes before unpacking, when the pack ships checksums.
 
     Args:
         pack: The repack.
@@ -3036,6 +3150,12 @@ def check_volumes(pack: PackFiles, bar: ProgressBar) -> None:
     Raises:
         UnfitError: When a volume is damaged or a required one is missing.
     """
+    if pack.volumes_manifest is None:
+        print(
+            "volumes: no checksums in this pack; only FreeArc's own checks "
+            "while unpacking"
+        )
+        return
     report = verify_bins(pack, bar)
     print(f"bins: {describe_report(report, selective_missing=True)}")
     if report.bad:
@@ -3047,11 +3167,11 @@ def check_volumes(pack: PackFiles, bar: ProgressBar) -> None:
         raise UnfitError(f"missing volumes: {', '.join(missing)}")
 
 
-def measure_unpacked_size(pack: PackFiles, tools: Toolchain, log_path: Path) -> int:
+def measure_unpacked_size(source: Path, tools: Toolchain, log_path: Path) -> int:
     """Ask the extractor how many bytes the volumes unpack to.
 
     Args:
-        pack: The repack.
+        source: Folder handed to the extractor.
         tools: Wine and the extractor.
         log_path: Run log.
 
@@ -3062,9 +3182,7 @@ def measure_unpacked_size(pack: PackFiles, tools: Toolchain, log_path: Path) -> 
         UnfitError: When the listing fails or reports nothing.
     """
     listing: list[str] = []
-    command = build_extract_command(
-        tools, pack.pack_dir, None, ExtractFlags(list_only=True)
-    )
+    command = build_extract_command(tools, source, None, ExtractFlags(list_only=True))
     code = run_streaming(command, log_path, echo=False, on_line=listing.append)
     total = parse_unpacked_bytes("".join(listing))
     if code != 0 or total <= 0:
@@ -3180,16 +3298,17 @@ def run_extract(
     """
     if not options.skip_md5:
         check_volumes(pack, bar)
-    total = measure_unpacked_size(pack, tools, options.log_path)
-    ensure_free_space(options.dest, total)
-    print(
-        f"unpacking {len(pack.bins)} volume(s), {total / 1024**3:.2f} GiB "
-        f"into {options.dest}"
-    )
-    session = ExtractSession(
-        pack, tools, options, ProgressTarget(bar, options.dest, total)
-    )
-    code = unpack_volumes(session)
+    with extractor_source(pack) as source:
+        total = measure_unpacked_size(source, tools, options.log_path)
+        ensure_free_space(options.dest, total)
+        print(
+            f"unpacking {len(pack.volumes)} volume(s), {total / 1024**3:.2f} GiB "
+            f"into {options.dest}"
+        )
+        session = ExtractSession(
+            source, tools, options, ProgressTarget(bar, options.dest, total)
+        )
+        code = unpack_volumes(session)
     finish_code = finish_destination(
         options.dest,
         tools.wine,
@@ -3248,13 +3367,15 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     """
     parser = argparse.ArgumentParser(
         prog="unfit",
-        description="Verify and unpack FitGirl repacks on Linux and macOS (via Wine).",
+        description=(
+            "Verify and unpack FitGirl and DODI repacks on Linux and macOS (via Wine)."
+        ),
     )
     parser.add_argument(
         "pack_dir",
         type=Path,
         help=(
-            "folder with setup.exe and fg-*.bin "
+            "folder with setup.exe and fg-*.bin (FitGirl) or *.doi (DODI) "
             "(with --finish and no -d: the unpacked folder)"
         ),
     )
@@ -3262,7 +3383,9 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         "-d", "--dest", type=Path, help="where to unpack (default: ~/Games/<name>)"
     )
     parser.add_argument(
-        "--check", action="store_true", help="only verify the .bin volumes"
+        "--check",
+        action="store_true",
+        help="only verify the .bin volumes (FitGirl; DODI packs ship no checksums)",
     )
     parser.add_argument(
         "--list", action="store_true", help="only list archive contents"
@@ -3355,6 +3478,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         tools = Toolchain(detect_wine(args.wine), ensure_extractor(args.extractor))
         log_path = log_path_for(pack)
+        check_windows_ansi(extractor_dir(pack))
         if args.list:
             return run_list(
                 pack, tools, log_path, verbose=args.verbose, echo=not args.quiet
@@ -3365,22 +3489,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             .expanduser()
             .resolve()
         )
-        check_windows_ansi(pack.pack_dir)
         check_windows_ansi(dest)
 
         if args.dry_run:
-            command = build_extract_command(
-                tools,
-                pack.pack_dir,
-                dest,
-                ExtractFlags(skip_bin_check=True, skip_verify=True),
-            )
-            print(
-                f"would verify {len(pack.bins)} volume(s) against {pack.bins_manifest}"
-            )
-            print(f"would run: {shlex.join(command)}")
-            if dest.exists() and any(dest.iterdir()):
-                print("note: destination is not empty, a real run needs --overwrite")
+            print_dry_run(pack, tools, dest)
             return 0
 
         check_destination(pack.pack_dir, dest, overwrite=args.overwrite)

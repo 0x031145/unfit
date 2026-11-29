@@ -221,7 +221,7 @@ def test_find_pack_files_requires_setup_and_bins(tmp_path: Path) -> None:
     make_file(tmp_path / "MD5/fitgirl-bins.md5", b"; empty\n")
     pack = unfit.find_pack_files(tmp_path)
     assert pack.pack_dir == tmp_path
-    assert pack.bins == (tmp_path / "fg-01.bin",)
+    assert pack.volumes == (tmp_path / "fg-01.bin",)
 
 
 def test_required_missing_ignores_selective() -> None:

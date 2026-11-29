@@ -1,11 +1,11 @@
 # unfit
 
-Verify and unpack FitGirl repacks on Linux and macOS, without remembering the
-Wine incantation.
+Verify and unpack FitGirl and DODI repacks on Linux and macOS, without
+remembering the Wine incantation.
 
 > [!CAUTION]
 > unfit does not work with every repack. It has been tested on a handful of
-> packs only, and is unofficial: not affiliated with FitGirl or with
+> packs only, and is unofficial: not affiliated with FitGirl, DODI or
 > fitgirl-extractor.
 >
 > - Only packs whose `setup.exe` is Inno Setup and ships `unarc.dll` (FreeArc)
@@ -19,6 +19,8 @@ Wine incantation.
 >   are not applied.
 >
 > Keep the `.bin` files until the final check reports `0 bad, 0 missing`.
+> DODI packs have no checksums to check against: keep the `.doi` files until
+> the game runs.
 
 ```sh
 unfit /path/to/repack/
@@ -94,8 +96,8 @@ ln -sf "$PWD/unfit.py" ~/.local/bin/unfit
 ## Usage
 
 ```
-unfit PACK_DIR [-d DEST]        verify .bin volumes, then unpack
-unfit --check PACK_DIR          verify .bin volumes only
+unfit PACK_DIR [-d DEST]        verify .bin volumes (FitGirl), then unpack
+unfit --check PACK_DIR          verify .bin volumes only (FitGirl)
 unfit --list PACK_DIR           list archive contents
 unfit --finish PACK_DIR -d DIR  replay post-install steps on an unpacked DIR
 unfit --finish DIR              same, without the commands in setup.exe
@@ -126,9 +128,11 @@ extraction failure, `2` environment or usage error, `130` interrupted.
 
 ## What it does
 
-1. Finds `setup.exe`, the `fg-*.bin` volumes and `MD5/*.md5`.
+1. Finds `setup.exe`, the `fg-*.bin` volumes and `MD5/*.md5`, or, for a DODI
+   pack, the `*.doi` volumes (see [DODI packs](#dodi-packs)).
 2. Hashes each present volume; missing `fg-selective-*` volumes are ignored
-   (FitGirl treats them as optional), anything else aborts.
+   (FitGirl treats them as optional), anything else aborts. DODI packs skip
+   this step.
 3. Runs `fitgirl-extractor --list` to learn the exact unpacked size, creates the
    destination, then checks free space.
 4. Unpacks with `--skip-bin-check --skip-verify`, streaming and logging the
@@ -140,6 +144,21 @@ extraction failure, `2` environment or usage error, `130` interrupted.
    commands (all below).
 7. Verifies the result against `_Redist/fitgirl.md5`, hashing up to eight
    files at a time.
+
+### DODI packs
+
+DODI repacks ship `setup.exe` (Inno Setup, with `unarc.dll` and the `cls-*`
+decompressors) and `data1.doi`, `data2.doi`, ... These are FreeArc archives
+like FitGirl's volumes, and the install script unpacks each one straight into
+the game folder. fitgirl-extractor only picks up `*.bin` archives, so unfit
+links `setup.exe` and each volume as `<name>.bin` into a per-run folder under
+its state folder (`~/.local/state/unfit/staging/` on Linux), hands that folder
+to the extractor, and removes it afterwards. The `.doi` files are only read.
+
+DODI packs carry no MD5 lists: `--check` exits with code `2`, volume hashing
+and the final check are skipped, and FreeArc's own CRC checks while unpacking
+are the only integrity check. Extractor messages name the volumes by their
+linked `.bin` names (`data1.bin`).
 
 ### Layout repair
 
@@ -259,7 +278,7 @@ For each command, in order:
 
 ## Limitations
 
-`unfit` does not run FitGirl's other install steps: redistributables in
+`unfit` does not run the repack's other install steps: redistributables in
 `_Redist\` (e.g. `vc_redist.x64.exe`), registry entries, shortcuts, or renames
 the install script performs on other files. Install the redistributables into
 the game's Wine prefix if the launcher needs them. Post-install steps that
