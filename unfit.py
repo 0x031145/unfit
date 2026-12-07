@@ -365,7 +365,11 @@ def find_pack_files(pack_dir: Path, options: RunOptions) -> PackFiles:
         UnfitError: If the folder is not a recognisable FitGirl or DODI repack.
     """
     setup = find_setup(pack_dir)
-    if options.fitgirl or (not options.dodi and not options.generic):
+
+    fitgirl = options.fitgirl or (not options.dodi and not options.generic)
+    dodi = options.dodi or (not options.fitgirl and not options.generic)
+    generic = options.generic
+    if fitgirl:
         bins = tuple(
             sorted(path for path in pack_dir.glob(
                 FITGIRL_VOLUME_GLOB) if path.is_file())
@@ -375,7 +379,7 @@ def find_pack_files(pack_dir: Path, options: RunOptions) -> PackFiles:
             if not manifests:
                 raise UnfitError(f"no MD5/*.md5 manifest in {pack_dir}")
             return PackFiles(pack_dir, setup, bins, manifests[0])
-    if options.dodi or (not options.fitgirl and not options.generic):
+    if dodi:
         dodi = tuple(
             sorted(
                 path
@@ -385,7 +389,7 @@ def find_pack_files(pack_dir: Path, options: RunOptions) -> PackFiles:
         )
         if dodi:
             return PackFiles(pack_dir, setup, dodi, None)
-    if options.generic:
+    if generic:
         generic = tuple(
             sorted(
                 path
@@ -395,9 +399,15 @@ def find_pack_files(pack_dir: Path, options: RunOptions) -> PackFiles:
         )
         if generic:
             return PackFiles(pack_dir, setup, generic, None)
+    if options.fitgirl:
+        raise UnfitError(f"no {FITGIRL_VOLUME_GLOB} volumes in {pack_dir}")
+    elif options.dodi:
+        raise UnfitError(f"no *{DODI_VOLUME_SUFFIX} volumes in {pack_dir}")
+    elif options.generic:
+        raise UnfitError(
+            f"no generic *{GENERIC_VOLUME_SUFFIX} volumes in {pack_dir}")
     raise UnfitError(
-        f"no {FITGIRL_VOLUME_GLOB}, *{DODI_VOLUME_SUFFIX}, or generic *{GENERIC_VOLUME_SUFFIX} volumes in {pack_dir}"
-    )
+        f"no {FITGIRL_VOLUME_GLOB}, or *{DODI_VOLUME_SUFFIX} volumes in {pack_dir}")
 
 
 def extractor_dir(pack: PackFiles) -> Path:
