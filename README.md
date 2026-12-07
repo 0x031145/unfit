@@ -115,6 +115,7 @@ unfit --finish DIR              same, without the commands in setup.exe
 | `--no-post-install` | do not replay `work\build*.bat` or the install-script commands (see below) |
 | `--finish` | work on an already unpacked folder: repair, replay post-install steps, verify. With `-d DIR`, the argument is the pack folder (its `setup.exe` is read for install-script commands) and `DIR` the unpacked folder |
 | `--overwrite` | allow a non-empty destination |
+| `--allow-partial` | skip damaged or missing required volumes instead of aborting (missing optional volumes are already ignored) |
 | `--extractor PATH` | use another `fitgirl-extractor.exe` |
 | `--wine PATH` | use another Wine binary |
 | `--no-progress` | no progress line (useful in logs) |
@@ -132,9 +133,11 @@ extraction failure, `2` environment or usage error, `130` interrupted.
 
 1. Finds `setup.exe`, the `fg-*.bin` volumes and `MD5/*.md5`, or, for a DODI
    pack, the `*.doi` volumes (see [DODI packs](#dodi-packs)).
-2. Hashes each present volume; missing `fg-selective-*` volumes are ignored
-   (FitGirl treats them as optional), anything else aborts. DODI packs skip
-   this step.
+2. Hashes each present volume. Missing `fg-selective-*` and `fg-optional-*`
+   volumes are ignored (optional downloads). Damaged or missing required
+   volumes abort unless `--allow-partial` is set, in which case they are passed
+   to the extractor as `--exclude` and the final check reports the files that
+   came from them. DODI packs skip this step.
 3. Runs `fitgirl-extractor --list` to learn the exact unpacked size, creates the
    destination, then checks free space.
 4. Unpacks with `--skip-bin-check --skip-verify`, streaming and logging the

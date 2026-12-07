@@ -6,6 +6,7 @@ import hashlib
 import os
 import shutil
 import sys
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 import pytest
@@ -85,9 +86,10 @@ def test_parse_unpacked_bytes(listing: str, expected: int) -> None:
     assert unfit.parse_unpacked_bytes(listing) == expected
 
 
-def test_is_selective() -> None:
-    assert unfit.is_selective("fg-selective-music.bin")
-    assert not unfit.is_selective("fg-01.bin")
+def test_is_optional_volume() -> None:
+    assert unfit.is_optional_volume("fg-selective-music.bin")
+    assert unfit.is_optional_volume("fg-optional-recompile-files.bin")
+    assert not unfit.is_optional_volume("fg-01.bin")
 
 
 def test_hash_file_matches_hashlib(tmp_path: Path) -> None:
@@ -224,9 +226,12 @@ def test_find_pack_files_requires_setup_and_bins(tmp_path: Path) -> None:
     assert pack.volumes == (tmp_path / "fg-01.bin",)
 
 
-def test_required_missing_ignores_selective() -> None:
+def test_required_missing_ignores_optional_volumes() -> None:
     report = unfit.VerifyReport(
-        total=3, ok=[], bad=[], missing=["fg-selective-4k.bin", "fg-03.bin"]
+        total=4,
+        ok=[],
+        bad=[],
+        missing=["fg-selective-4k.bin", "fg-optional-recompile-files.bin", "fg-03.bin"],
     )
     assert unfit.required_missing(report) == ["fg-03.bin"]
 
@@ -254,15 +259,14 @@ def test_sha256_file(tmp_path: Path) -> None:
 def test_describe_report_mentions_optional_volumes_only_when_absent() -> None:
     report = unfit.VerifyReport(total=2, ok=["fg-01.bin", "fg-02.bin"])
     assert (
-        unfit.describe_report(report, selective_missing=True)
-        == "2 ok, 0 bad, 0 missing"
+        unfit.describe_report(report, optional_missing=True) == "2 ok, 0 bad, 0 missing"
     )
-    report.missing = ["fg-selective-4k.bin"]
-    assert "1 optional selective volume(s) ignored" in unfit.describe_report(
-        report, selective_missing=True
+    report.missing = ["fg-optional-recompile-files.bin"]
+    assert "1 optional volume(s) ignored" in unfit.describe_report(
+        report, optional_missing=True
     )
     report.missing = ["fg-03.bin"]
-    assert "optional" not in unfit.describe_report(report, selective_missing=True)
+    assert "optional" not in unfit.describe_report(report, optional_missing=True)
 
 
 def test_proton_candidates_prefers_experimental(
@@ -390,3 +394,84 @@ def test_wine_environment_keeps_a_chosen_moltenvk_log_level(
     monkeypatch.setattr(sys, "platform", "darwin")
 
     assert unfit.wine_environment()["MVK_CONFIG_LOG_LEVEL"] == "2"
+
+
+def test_check_volumes_ignores_missing_optional(
+    make_pack: Callable[[str, Sequence[str]], Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    pack_dir = make_pack(
+        "Example Game [FitGirl Repack]", ["fg-01.bin", "fg-optional-extra.bin"]
+    )
+    (pack_dir / "fg-optional-extra.bin").unlink()
+    pack = unfit.find_pack_files(pack_dir)
+    bar = unfit.ProgressBar(enabled=False)
+
+    exclude = unfit.check_volumes(pack, bar)
+
+    output = capsys.readouterr().out
+    assert exclude == ()
+    assert "optional volume(s) not present: fg-optional-extra.bin" in output
+
+
+def test_check_volumes_rejects_bad_required_without_allow_partial(
+    make_pack: Callable[[str, Sequence[str]], Path],
+) -> None:
+    pack_dir = make_pack("Example Game [FitGirl Repack]", ["fg-01.bin", "fg-02.bin"])
+    (pack_dir / "fg-01.bin").write_bytes(b"corrupt")
+    pack = unfit.find_pack_files(pack_dir)
+    bar = unfit.ProgressBar(enabled=False)
+
+    with pytest.raises(unfit.UnfitError, match="--allow-partial"):
+        unfit.check_volumes(pack, bar)
+
+
+def test_check_volumes_skips_bad_required_with_allow_partial(
+    make_pack: Callable[[str, Sequence[str]], Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    pack_dir = make_pack("Example Game [FitGirl Repack]", ["fg-01.bin", "fg-02.bin"])
+    (pack_dir / "fg-01.bin").write_bytes(b"corrupt")
+    pack = unfit.find_pack_files(pack_dir)
+    bar = unfit.ProgressBar(enabled=False)
+
+    exclude = unfit.check_volumes(pack, bar, allow_partial=True)
+
+    output = capsys.readouterr().out
+    assert exclude == ("fg-01.bin",)
+    assert "skipping 1 unusable volume(s): fg-01.bin" in output
+
+
+def test_check_volumes_rejects_missing_required_without_allow_partial(
+    make_pack: Callable[[str, Sequence[str]], Path],
+) -> None:
+    pack_dir = make_pack("Example Game [FitGirl Repack]", ["fg-01.bin", "fg-02.bin"])
+    (pack_dir / "fg-02.bin").unlink()
+    pack = unfit.find_pack_files(pack_dir)
+    bar = unfit.ProgressBar(enabled=False)
+
+    with pytest.raises(unfit.UnfitError, match="--allow-partial"):
+        unfit.check_volumes(pack, bar)
+
+
+def test_check_volumes_skips_missing_required_with_allow_partial(
+    make_pack: Callable[[str, Sequence[str]], Path],
+) -> None:
+    pack_dir = make_pack("Example Game [FitGirl Repack]", ["fg-01.bin", "fg-02.bin"])
+    (pack_dir / "fg-02.bin").unlink()
+    pack = unfit.find_pack_files(pack_dir)
+    bar = unfit.ProgressBar(enabled=False)
+
+    exclude = unfit.check_volumes(pack, bar, allow_partial=True)
+
+    assert exclude == ("fg-02.bin",)
+
+
+def test_check_volumes_rejects_when_all_volumes_unusable(
+    make_pack: Callable[[str, Sequence[str]], Path],
+) -> None:
+    pack_dir = make_pack("Example Game [FitGirl Repack]", ["fg-01.bin"])
+    (pack_dir / "fg-01.bin").write_bytes(b"corrupt")
+    pack = unfit.find_pack_files(pack_dir)
+    bar = unfit.ProgressBar(enabled=False)
+
+    with pytest.raises(unfit.UnfitError, match="no usable volumes"):
+        unfit.check_volumes(pack, bar, allow_partial=True)

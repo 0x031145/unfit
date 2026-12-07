@@ -113,3 +113,98 @@ def test_rejects_a_destination_inside_the_pack(
 
     assert code == 2
     assert not (pack / "output").exists()
+
+
+def test_allow_partial_skips_bad_required_volume(
+    sandbox: Path,
+    make_pack: Callable[[str, Sequence[str]], Path],
+    make_wine: Callable[[str], Path],
+    extractor_stub: Path,
+) -> None:
+    pack = make_pack(PACK_NAME, ["fg-01.bin", "fg-02.bin"])
+    (pack / "fg-02.bin").write_bytes(b"corrupt")
+    fake_wine = r"""#!/usr/bin/env python3
+import hashlib
+import sys
+from pathlib import Path
+
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("wine-11.0 (fake)")
+    raise SystemExit(0)
+if "--list" in args:
+    excluded = set()
+    for index, arg in enumerate(args):
+        if arg == "--exclude" and index + 1 < len(args):
+            excluded.add(args[index + 1])
+    volumes = [p for p in Path(args[1]).glob("fg-*.bin") if p.name not in excluded]
+    for _ in volumes:
+        print("    1 files, 1 MB unpacked, 1 MB packed")
+    raise SystemExit(0)
+
+destination = Path(args[args.index("-d") + 1])
+destination.mkdir(parents=True, exist_ok=True)
+excluded = set()
+for index, arg in enumerate(args):
+    if arg == "--exclude" and index + 1 < len(args):
+        excluded.add(args[index + 1])
+for volume in sorted(Path(args[1]).glob("fg-*.bin")):
+    if volume.name in excluded:
+        continue
+    payload = destination / volume.stem
+    payload.write_bytes(volume.read_bytes())
+redist = destination / "_Redist"
+redist.mkdir(exist_ok=True)
+lines = []
+for path in sorted(destination.iterdir()):
+    if path.is_file():
+        digest = hashlib.md5(path.read_bytes()).hexdigest()
+        lines.append(f"{digest} *..\\{path.name}\n")
+(redist / "fitgirl.md5").write_text("".join(lines))
+"""
+
+    code = unfit.main(
+        [
+            str(pack),
+            "-d",
+            str(sandbox / "out"),
+            "--wine",
+            str(make_wine(fake_wine)),
+            "--extractor",
+            str(extractor_stub),
+            "--allow-partial",
+            "--no-progress",
+        ]
+    )
+
+    assert code == 0
+    assert (sandbox / "out" / "fg-01").is_file()
+    assert not (sandbox / "out" / "fg-02").exists()
+
+
+def test_optional_volume_does_not_block_extraction(
+    sandbox: Path,
+    make_pack: Callable[[str, Sequence[str]], Path],
+    make_wine: Callable[[str], Path],
+    extractor_stub: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    pack = make_pack(PACK_NAME, ["fg-01.bin", "fg-optional-extra.bin"])
+    (pack / "fg-optional-extra.bin").unlink()
+
+    code = unfit.main(
+        [
+            str(pack),
+            "-d",
+            str(sandbox / "out"),
+            "--wine",
+            str(make_wine(FAKE_WINE)),
+            "--extractor",
+            str(extractor_stub),
+            "--no-progress",
+        ]
+    )
+    output = capsys.readouterr().out
+
+    assert code == 0
+    assert "optional volume(s) not present: fg-optional-extra.bin" in output

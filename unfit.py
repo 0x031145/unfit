@@ -100,7 +100,7 @@ PROGRESS_INTERVAL = 1.5
 REDRAW_INTERVAL = 0.2
 HASH_WORKERS = min(8, os.cpu_count() or 1)
 
-SELECTIVE_PREFIX = "fg-selective"
+OPTIONAL_VOLUME_PREFIXES = ("fg-selective-", "fg-optional-")
 FITGIRL_VOLUME_GLOB = "fg-*.bin"
 DODI_VOLUME_SUFFIX = ".doi"
 EXTRACTOR_VOLUME_SUFFIX = ".bin"
@@ -149,6 +149,7 @@ class RunOptions:
     skip_md5: bool = False
     skip_verify: bool = False
     skip_post_install: bool = False
+    allow_partial: bool = False
     verbose: bool = False
     echo: bool = True
 
@@ -448,16 +449,21 @@ def extractor_source(pack: PackFiles) -> Iterator[Path]:
         remove_tree(staging)
 
 
-def is_selective(relative_path: str) -> bool:
-    """Return True for optional selective-download volumes.
+def is_optional_volume(relative_path: str) -> bool:
+    """Return True for volumes FitGirl ships as optional downloads.
+
+    Both selective-download (``fg-selective-*``) and optional
+    (``fg-optional-*``) volumes can be missing: the installer works without
+    them, even though ``fitgirl-bins.md5`` lists every volume.
 
     Args:
         relative_path: Volume path from the bins manifest.
 
     Returns:
-        True for ``fg-selective-*`` volumes.
+        True for optional volumes.
     """
-    return PurePosixPath(relative_path).name.lower().startswith(SELECTIVE_PREFIX)
+    name = PurePosixPath(relative_path).name.lower()
+    return any(name.startswith(prefix) for prefix in OPTIONAL_VOLUME_PREFIXES)
 
 
 def hash_file(path: Path, on_chunk: Callable[[int], None] | None = None) -> str:
@@ -568,12 +574,12 @@ def verify_against_manifest(
     return report
 
 
-def describe_report(report: VerifyReport, *, selective_missing: bool = False) -> str:
+def describe_report(report: VerifyReport, *, optional_missing: bool = False) -> str:
     """Render a one-line verification summary.
 
     Args:
         report: Verification outcome.
-        selective_missing: Mention missing selective volumes as ignored.
+        optional_missing: Mention missing optional volumes as ignored.
 
     Returns:
         A summary such as ``3 ok, 0 bad, 1 missing``.
@@ -581,9 +587,9 @@ def describe_report(report: VerifyReport, *, selective_missing: bool = False) ->
     summary = (
         f"{len(report.ok)} ok, {len(report.bad)} bad, {len(report.missing)} missing"
     )
-    optional = sum(1 for relative in report.missing if is_selective(relative))
-    if selective_missing and optional:
-        summary += f" ({optional} optional selective volume(s) ignored)"
+    optional = sum(1 for relative in report.missing if is_optional_volume(relative))
+    if optional_missing and optional:
+        summary += f" ({optional} optional volume(s) ignored)"
     return summary
 
 
@@ -896,6 +902,7 @@ class ExtractFlags:
     skip_verify: bool = False
     verbose: bool = False
     only: tuple[str, ...] = ()
+    exclude: tuple[str, ...] = ()
 
 
 def build_extract_command(
@@ -919,6 +926,8 @@ def build_extract_command(
         command.append("--list")
     for volume in flags.only:
         command.extend(["--only", volume])
+    for volume in flags.exclude:
+        command.extend(["--exclude", volume])
     if flags.skip_bin_check:
         command.append("--skip-bin-check")
     if flags.skip_verify:
@@ -1110,21 +1119,39 @@ def verify_bins(pack: PackFiles, bar: ProgressBar) -> VerifyReport:
             f"  {entry.path}: MISMATCH (expected {entry.expected}, got {entry.actual})"
         )
     for relative in report.missing:
-        label = "missing (selective, ignored)" if is_selective(relative) else "MISSING"
+        label = (
+            "missing (optional, ignored)" if is_optional_volume(relative) else "MISSING"
+        )
         print(f"  {relative}: {label}")
     return report
 
 
 def required_missing(report: VerifyReport) -> list[str]:
-    """Missing volumes that are not optional selective downloads.
+    """Missing volumes that are not optional downloads.
 
     Args:
         report: Volume verification outcome.
 
     Returns:
-        Missing volumes that block unpacking.
+        Missing required volumes.
     """
-    return [relative for relative in report.missing if not is_selective(relative)]
+    return [relative for relative in report.missing if not is_optional_volume(relative)]
+
+
+def unusable_volumes(report: VerifyReport) -> list[str]:
+    """Volumes that cannot be unpacked: damaged, or missing required ones.
+
+    Missing optional volumes are not returned; they are simply absent.
+
+    Args:
+        report: Volume verification outcome.
+
+    Returns:
+        Volume names to exclude from extraction.
+    """
+    bad = [entry.path for entry in report.bad]
+    missing_required = required_missing(report)
+    return sorted(set(bad) | set(missing_required))
 
 
 def destination_manifest(dest: Path) -> dict[str, str] | None:
@@ -2882,7 +2909,7 @@ def run_check(pack: PackFiles, bar: ProgressBar) -> int:
         0 when every required volume matched, 1 otherwise.
     """
     report = verify_bins(pack, bar)
-    print(f"bins: {describe_report(report, selective_missing=True)}")
+    print(f"bins: {describe_report(report, optional_missing=True)}")
     return 1 if report.bad or required_missing(report) else 0
 
 
@@ -2895,16 +2922,37 @@ def print_dry_run(pack: PackFiles, tools: Toolchain, dest: Path) -> None:
         dest: Destination folder.
     """
     source = extractor_dir(pack)
-    command = build_extract_command(
-        tools, source, dest, ExtractFlags(skip_bin_check=True, skip_verify=True)
-    )
+    exclude: tuple[str, ...] = ()
     if pack.volumes_manifest is None:
         print(f"would not verify {len(pack.volumes)} volume(s): no checksums")
     else:
+        manifest = read_md5_manifest(pack.volumes_manifest)
+        present = {
+            relative for relative in manifest if (pack.pack_dir / relative).is_file()
+        }
+        missing = sorted(set(manifest) - present)
+        missing_required = [name for name in missing if not is_optional_volume(name)]
+        exclude = tuple(missing_required)
         print(
             f"would verify {len(pack.volumes)} volume(s) "
             f"against {pack.volumes_manifest}"
         )
+        if missing:
+            optional = [name for name in missing if is_optional_volume(name)]
+            if optional:
+                print(f"note: optional volume(s) not present: {', '.join(optional)}")
+            if missing_required:
+                print(
+                    "note: required volume(s) missing: "
+                    f"{', '.join(missing_required)} "
+                    "(a real run needs --allow-partial to skip them)"
+                )
+    command = build_extract_command(
+        tools,
+        source,
+        dest,
+        ExtractFlags(skip_bin_check=True, skip_verify=True, exclude=exclude),
+    )
     if source != pack.pack_dir:
         print(f"would link the volumes as *{EXTRACTOR_VOLUME_SUFFIX} in {source}")
     print(f"would run: {shlex.join(command)}")
@@ -3085,6 +3133,7 @@ class ExtractSession:
     tools: Toolchain
     options: RunOptions
     progress: ProgressTarget
+    exclude: tuple[str, ...] = ()
 
     def unpack(self, extractor: Path, only: tuple[str, ...], failed: list[str]) -> int:
         """Run the extractor on the selected volumes (all when ``only`` is empty).
@@ -3102,6 +3151,7 @@ class ExtractSession:
             skip_verify=True,
             verbose=self.options.verbose,
             only=only,
+            exclude=self.exclude,
         )
         tools = dataclasses.replace(self.tools, extractor=extractor)
         command = build_extract_command(tools, self.source, self.options.dest, flags)
@@ -3157,40 +3207,71 @@ def retry_with_tools(
     return 0
 
 
-def check_volumes(pack: PackFiles, bar: ProgressBar) -> None:
-    """Verify the volumes before unpacking, when the pack ships checksums.
+def check_volumes(
+    pack: PackFiles, bar: ProgressBar, *, allow_partial: bool = False
+) -> tuple[str, ...]:
+    """Verify the volumes and select those safe to unpack.
+
+    Missing optional volumes are ignored. Damaged or missing required volumes
+    abort by default; with ``allow_partial`` they are excluded from extraction
+    and the final check reports the files that came from them.
 
     Args:
         pack: The repack.
         bar: Progress renderer for hashing.
+        allow_partial: Skip damaged or missing required volumes instead of aborting.
+
+    Returns:
+        Volume names to pass to the extractor as ``--exclude``.
 
     Raises:
-        UnfitError: When a volume is damaged or a required one is missing.
+        UnfitError: When no volume is usable, or a required volume is unusable
+            and partial extraction was not requested.
     """
     if pack.volumes_manifest is None:
         print(
             "volumes: no checksums in this pack; only FreeArc's own checks "
             "while unpacking"
         )
-        return
+        return ()
     report = verify_bins(pack, bar)
-    print(f"bins: {describe_report(report, selective_missing=True)}")
-    if report.bad:
+    print(f"bins: {describe_report(report, optional_missing=True)}")
+    if not report.ok:
+        raise UnfitError("no usable volumes: all volumes are missing or damaged")
+    bad = [entry.path for entry in report.bad]
+    missing_required = required_missing(report)
+    missing_optional = [
+        relative for relative in report.missing if is_optional_volume(relative)
+    ]
+    if bad and not allow_partial:
         raise UnfitError(
-            "volume checksum mismatch - delete and re-download those files"
+            "volume checksum mismatch - delete and re-download those files "
+            "(or rerun with --allow-partial to skip them)"
         )
-    missing = required_missing(report)
-    if missing:
-        raise UnfitError(f"missing volumes: {', '.join(missing)}")
+    if missing_required and not allow_partial:
+        raise UnfitError(
+            f"missing volumes: {', '.join(missing_required)} "
+            "(or rerun with --allow-partial to skip them)"
+        )
+    exclude = sorted(set(bad) | set(missing_required))
+    if missing_optional:
+        print(f"optional volume(s) not present: {', '.join(sorted(missing_optional))}")
+    if exclude:
+        print(f"skipping {len(exclude)} unusable volume(s): {', '.join(exclude)}")
+        print("files from skipped volumes will be reported by final verification")
+    return tuple(exclude)
 
 
-def measure_unpacked_size(source: Path, tools: Toolchain, log_path: Path) -> int:
+def measure_unpacked_size(
+    source: Path, tools: Toolchain, log_path: Path, *, exclude: Sequence[str] = ()
+) -> int:
     """Ask the extractor how many bytes the volumes unpack to.
 
     Args:
         source: Folder handed to the extractor.
         tools: Wine and the extractor.
         log_path: Run log.
+        exclude: Volumes to ignore, the same ones the real unpack skips.
 
     Returns:
         The unpacked size in bytes.
@@ -3199,7 +3280,9 @@ def measure_unpacked_size(source: Path, tools: Toolchain, log_path: Path) -> int
         UnfitError: When the listing fails or reports nothing.
     """
     listing: list[str] = []
-    command = build_extract_command(tools, source, None, ExtractFlags(list_only=True))
+    command = build_extract_command(
+        tools, source, None, ExtractFlags(list_only=True, exclude=tuple(exclude))
+    )
     code = run_streaming(command, log_path, echo=False, on_line=listing.append)
     total = parse_unpacked_bytes("".join(listing))
     if code != 0 or total <= 0:
@@ -3313,17 +3396,25 @@ def run_extract(
     Raises:
         UnfitError: When the volumes, listing or free space rule out unpacking.
     """
-    if not options.skip_md5:
-        check_volumes(pack, bar)
+    exclude = (
+        check_volumes(pack, bar, allow_partial=options.allow_partial)
+        if not options.skip_md5
+        else ()
+    )
     with extractor_source(pack) as source:
-        total = measure_unpacked_size(source, tools, options.log_path)
+        total = measure_unpacked_size(source, tools, options.log_path, exclude=exclude)
         ensure_free_space(options.dest, total)
+        usable = [volume for volume in pack.volumes if volume.name not in exclude]
         print(
-            f"unpacking {len(pack.volumes)} volume(s), {total / 1024**3:.2f} GiB "
+            f"unpacking {len(usable)} volume(s), {total / 1024**3:.2f} GiB "
             f"into {options.dest}"
         )
         session = ExtractSession(
-            source, tools, options, ProgressTarget(bar, options.dest, total)
+            source,
+            tools,
+            options,
+            ProgressTarget(bar, options.dest, total),
+            exclude,
         )
         code = unpack_volumes(session)
     finish_code = finish_destination(
@@ -3436,6 +3527,14 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser.add_argument(
         "--overwrite", action="store_true", help="allow a non-empty destination"
     )
+    parser.add_argument(
+        "--allow-partial",
+        action="store_true",
+        help=(
+            "skip damaged or missing required volumes instead of aborting; "
+            "missing optional volumes are already ignored"
+        ),
+    )
     parser.add_argument("--extractor", type=Path, help="path to fitgirl-extractor.exe")
     parser.add_argument("--wine", type=Path, help="path to a wine binary")
     parser.add_argument(
@@ -3527,6 +3626,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 skip_md5=args.skip_md5,
                 skip_verify=args.skip_verify,
                 skip_post_install=args.no_post_install,
+                allow_partial=args.allow_partial,
                 verbose=args.verbose,
                 echo=not args.quiet,
             ),
