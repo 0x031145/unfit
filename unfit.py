@@ -340,14 +340,16 @@ def find_setup(pack_dir: Path) -> Path:
     for entry in sorted(pack_dir.iterdir()):
         if entry.name.lower() == "setup.exe" and entry.is_file():
             return entry
-    raise UnfitError(f"no setup.exe in {pack_dir} - is this a FitGirl or DODI repack?")
+    raise UnfitError(f"no setup.exe in {pack_dir} - is this a supported repack?")
 
 
 def find_pack_files(pack_dir: Path) -> PackFiles:
     """Locate ``setup.exe``, the volumes and, for FitGirl, the MD5 manifest.
 
     FitGirl volumes are ``fg-*.bin`` and come with ``MD5/*.md5``. DODI
-    volumes are ``*.doi`` and ship no checksums.
+    volumes are ``*.doi`` and ship no checksums. Some other InnoSetup/FreeArc
+    repacks ship plain ``*.bin`` volumes with no checksum list; they are
+    accepted after the FitGirl and DODI checks.
 
     Args:
         pack_dir: The repack folder.
@@ -356,7 +358,7 @@ def find_pack_files(pack_dir: Path) -> PackFiles:
         The files that make up the repack.
 
     Raises:
-        UnfitError: If the folder is not a recognisable FitGirl or DODI repack.
+        UnfitError: If the folder is not a recognised repack.
     """
     setup = find_setup(pack_dir)
     bins = tuple(
@@ -376,8 +378,20 @@ def find_pack_files(pack_dir: Path) -> PackFiles:
     )
     if dodi:
         return PackFiles(pack_dir, setup, dodi, None)
+    generic_bins = tuple(
+        sorted(
+            path
+            for path in pack_dir.iterdir()
+            if path.is_file()
+            and path.suffix.lower() == EXTRACTOR_VOLUME_SUFFIX
+            and path.name.lower() != "setup.exe"
+        )
+    )
+    if generic_bins:
+        return PackFiles(pack_dir, setup, generic_bins, None)
     raise UnfitError(
-        f"no {FITGIRL_VOLUME_GLOB} or *{DODI_VOLUME_SUFFIX} volumes in {pack_dir}"
+        f"no {FITGIRL_VOLUME_GLOB}, *{DODI_VOLUME_SUFFIX}, "
+        f"or *{EXTRACTOR_VOLUME_SUFFIX} volumes in {pack_dir}"
     )
 
 
@@ -1085,8 +1099,7 @@ def verify_bins(pack: PackFiles, bar: ProgressBar) -> VerifyReport:
     """
     if pack.volumes_manifest is None:
         raise UnfitError(
-            f"{pack.pack_dir.name} ships no volume checksums (DODI packs have "
-            "none); nothing to check"
+            f"{pack.pack_dir.name} ships no volume checksums; nothing to check"
         )
     manifest = read_md5_manifest(pack.volumes_manifest)
     report = verify_against_manifest(pack.pack_dir, manifest, bar)
@@ -3379,7 +3392,8 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         "pack_dir",
         type=Path,
         help=(
-            "folder with setup.exe and fg-*.bin (FitGirl) or *.doi (DODI) "
+            "folder with setup.exe and fg-*.bin (FitGirl), *.doi (DODI), "
+            "or *.bin (generic InnoSetup/FreeArc) "
             "(with --finish and no -d: the unpacked folder)"
         ),
     )
@@ -3389,7 +3403,10 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser.add_argument(
         "--check",
         action="store_true",
-        help="only verify the .bin volumes (FitGirl; DODI packs ship no checksums)",
+        help=(
+            "only verify volumes against a checksum manifest "
+            "(FitGirl; DODI/generic packs ship no checksums)"
+        ),
     )
     parser.add_argument(
         "--list", action="store_true", help="only list archive contents"
