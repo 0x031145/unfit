@@ -1119,7 +1119,7 @@ def verify_bins(pack: PackFiles, bar: ProgressBar, options: RunOptions) -> Verif
         UnfitError: When the pack ships no volume checksums.
     """
     if options.generic and pack.volumes_manifest is None:
-        return VerifyReport(total=len(pack.volumes), ok=list(pack.volumes))
+        return VerifyReport(total=len(pack.volumes), ok=[str(path.expanduser().resolve()) for path in pack.volumes])
     elif pack.volumes_manifest is None:
         raise UnfitError(
             f"{pack.pack_dir.name} ships no volume checksums (DODI packs have "
@@ -3458,6 +3458,7 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     )
     parser.add_argument(
         "pack_dir",
+        nargs='?',
         type=Path,
         help=(
             "folder with setup.exe and fg-*.bin (FitGirl) or *.doi (DODI) "
@@ -3525,11 +3526,18 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         "--dry-run", action="store_true", help="print commands, do nothing"
     )
     parser.add_argument(
+        "-u", "--update", action="store_true", help="update the script"
+    )
+    parser.add_argument(
         "--version",
         action="version",
         version=f"unfit {UNFIT_VERSION} (fitgirl-extractor {EXTRACTOR_VERSION})",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if not args.update and args.pack_dir is None:
+        parser.error('the following arguments are required: pack_dir')
+    else:
+        return args
 
 
 def configure_logging() -> None:
@@ -3552,6 +3560,22 @@ def main(argv: Sequence[str] | None = None) -> int:
     configure_logging()
     args = parse_args(argv)
     bar = ProgressBar(enabled=not args.no_progress and sys.stderr.isatty())
+
+    # Self-update
+    if args.update:
+        with urllib.request.urlopen('https://raw.githubusercontent.com/0x031145/unfit/refs/heads/main/unfit.py') as res:
+            file = res.read().decode('utf-8')
+            # if not callable(getattr(file, "startsWith", None)) or not file.startsWith('#!'):
+            #     raise Exception('Failed to download the new version')
+
+            scrpath = Path(__file__).resolve()
+            if hash(file) == hash(scrpath.read_text()):
+                print('Already up-to-date!')
+                return 0
+
+            scrpath.write_text(file)
+            print('Successfully updated!')
+            return 0
 
     dest = (
         (args.dest or (Path.home() / "Games" /
