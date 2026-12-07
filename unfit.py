@@ -2913,13 +2913,16 @@ def run_check(pack: PackFiles, bar: ProgressBar) -> int:
     return 1 if report.bad or required_missing(report) else 0
 
 
-def print_dry_run(pack: PackFiles, tools: Toolchain, dest: Path) -> None:
+def print_dry_run(
+    pack: PackFiles, tools: Toolchain, dest: Path, *, allow_partial: bool = False
+) -> None:
     """Describe what an extraction run would do, without doing it.
 
     Args:
         pack: The repack.
         tools: Wine and the extractor.
         dest: Destination folder.
+        allow_partial: Skip damaged or missing required volumes instead of aborting.
     """
     source = extractor_dir(pack)
     exclude: tuple[str, ...] = ()
@@ -2932,7 +2935,6 @@ def print_dry_run(pack: PackFiles, tools: Toolchain, dest: Path) -> None:
         }
         missing = sorted(set(manifest) - present)
         missing_required = [name for name in missing if not is_optional_volume(name)]
-        exclude = tuple(missing_required)
         print(
             f"would verify {len(pack.volumes)} volume(s) "
             f"against {pack.volumes_manifest}"
@@ -2942,11 +2944,19 @@ def print_dry_run(pack: PackFiles, tools: Toolchain, dest: Path) -> None:
             if optional:
                 print(f"note: optional volume(s) not present: {', '.join(optional)}")
             if missing_required:
-                print(
-                    "note: required volume(s) missing: "
-                    f"{', '.join(missing_required)} "
-                    "(a real run needs --allow-partial to skip them)"
-                )
+                if allow_partial:
+                    exclude = tuple(missing_required)
+                    print(
+                        f"note: would skip missing required volume(s): "
+                        f"{', '.join(missing_required)}"
+                    )
+                else:
+                    print(
+                        "note: required volume(s) missing: "
+                        f"{', '.join(missing_required)} "
+                        "(a real run would abort; rerun with --allow-partial "
+                        "to skip them)"
+                    )
     command = build_extract_command(
         tools,
         source,
@@ -3427,6 +3437,11 @@ def run_extract(
             verify=not options.skip_verify,
         ),
     )
+    if exclude:
+        print(
+            "note: partial extraction - skipped unusable volume(s): "
+            f"{', '.join(exclude)}; missing or broken files may come from them"
+        )
     return 0 if code == 0 and finish_code == 0 else 1
 
 
@@ -3612,7 +3627,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         check_windows_ansi(dest)
 
         if args.dry_run:
-            print_dry_run(pack, tools, dest)
+            print_dry_run(pack, tools, dest, allow_partial=args.allow_partial)
             return 0
 
         check_destination(pack.pack_dir, dest, overwrite=args.overwrite)

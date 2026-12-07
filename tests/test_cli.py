@@ -120,6 +120,7 @@ def test_allow_partial_skips_bad_required_volume(
     make_pack: Callable[[str, Sequence[str]], Path],
     make_wine: Callable[[str], Path],
     extractor_stub: Path,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     pack = make_pack(PACK_NAME, ["fg-01.bin", "fg-02.bin"])
     (pack / "fg-02.bin").write_bytes(b"corrupt")
@@ -176,10 +177,12 @@ for path in sorted(destination.iterdir()):
             "--no-progress",
         ]
     )
+    output = capsys.readouterr().out
 
     assert code == 0
     assert (sandbox / "out" / "fg-01").is_file()
     assert not (sandbox / "out" / "fg-02").exists()
+    assert "partial extraction - skipped unusable volume(s): fg-02.bin" in output
 
 
 def test_optional_volume_does_not_block_extraction(
@@ -208,3 +211,34 @@ def test_optional_volume_does_not_block_extraction(
 
     assert code == 0
     assert "optional volume(s) not present: fg-optional-extra.bin" in output
+
+
+def test_dry_run_allow_partial_shows_exclude(
+    sandbox: Path,
+    make_pack: Callable[[str, Sequence[str]], Path],
+    make_wine: Callable[[str], Path],
+    extractor_stub: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    pack = make_pack(PACK_NAME, ["fg-01.bin", "fg-02.bin"])
+    (pack / "fg-02.bin").unlink()
+
+    code = unfit.main(
+        [
+            str(pack),
+            "-d",
+            str(sandbox / "out"),
+            "--wine",
+            str(make_wine(FAKE_WINE)),
+            "--extractor",
+            str(extractor_stub),
+            "--dry-run",
+            "--allow-partial",
+            "--no-progress",
+        ]
+    )
+    output = capsys.readouterr().out
+
+    assert code == 0
+    assert "--exclude fg-02.bin" in output
+    assert "would skip missing required volume(s): fg-02.bin" in output
