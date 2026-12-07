@@ -103,6 +103,7 @@ HASH_WORKERS = min(8, os.cpu_count() or 1)
 SELECTIVE_PREFIX = "fg-selective"
 FITGIRL_VOLUME_GLOB = "fg-*.bin"
 DODI_VOLUME_SUFFIX = ".doi"
+GENERIC_VOLUME_SUFFIX = ".bin"
 EXTRACTOR_VOLUME_SUFFIX = ".bin"
 MANIFEST_TAG = re.compile(r"\s*\[[^\]]*\]\s*$")
 LIST_TOTAL = re.compile(r"(\d+) files?, (\d+) MB unpacked", re.IGNORECASE)
@@ -146,6 +147,7 @@ class RunOptions:
 
     dest: Path
     log_path: Path
+    generic_pack: bool = False
     skip_md5: bool = False
     skip_verify: bool = False
     skip_post_install: bool = False
@@ -273,7 +275,8 @@ def parse_md5_manifest(text: str) -> dict[str, str]:
             continue
         relative = path.strip().lstrip("*").strip().replace("\\", "/")
         while relative.startswith(("../", "./")):
-            relative = relative[3:] if relative.startswith("../") else relative[2:]
+            relative = relative[3:] if relative.startswith(
+                "../") else relative[2:]
         if relative and is_safe_relative(relative):
             entries[relative] = digest.lower()
     return entries
@@ -340,10 +343,11 @@ def find_setup(pack_dir: Path) -> Path:
     for entry in sorted(pack_dir.iterdir()):
         if entry.name.lower() == "setup.exe" and entry.is_file():
             return entry
-    raise UnfitError(f"no setup.exe in {pack_dir} - is this a FitGirl or DODI repack?")
+    raise UnfitError(
+        f"no setup.exe in {pack_dir} - is this a FitGirl or DODI repack?")
 
 
-def find_pack_files(pack_dir: Path) -> PackFiles:
+def find_pack_files(pack_dir: Path, options: RunOptions) -> PackFiles:
     """Locate ``setup.exe``, the volumes and, for FitGirl, the MD5 manifest.
 
     FitGirl volumes are ``fg-*.bin`` and come with ``MD5/*.md5``. DODI
@@ -360,7 +364,8 @@ def find_pack_files(pack_dir: Path) -> PackFiles:
     """
     setup = find_setup(pack_dir)
     bins = tuple(
-        sorted(path for path in pack_dir.glob(FITGIRL_VOLUME_GLOB) if path.is_file())
+        sorted(path for path in pack_dir.glob(
+            FITGIRL_VOLUME_GLOB) if path.is_file())
     )
     if bins:
         manifests = sorted((pack_dir / "MD5").glob("*.md5"))
@@ -376,8 +381,18 @@ def find_pack_files(pack_dir: Path) -> PackFiles:
     )
     if dodi:
         return PackFiles(pack_dir, setup, dodi, None)
+    if options.generic_pack:
+        generic = tuple(
+            sorted(
+                path
+                for path in pack_dir.iterdir()
+                if path.suffix.lower() == GENERIC_VOLUME_SUFFIX and path.is_file()
+            )
+        )
+        if generic:
+            return PackFiles(pack_dir, setup, generic, None)
     raise UnfitError(
-        f"no {FITGIRL_VOLUME_GLOB} or *{DODI_VOLUME_SUFFIX} volumes in {pack_dir}"
+        f"no {FITGIRL_VOLUME_GLOB}, *{DODI_VOLUME_SUFFIX}, or generic *{GENERIC_VOLUME_SUFFIX} volumes in {pack_dir}"
     )
 
 
@@ -535,7 +550,8 @@ def verify_against_manifest(
             zip(
                 present,
                 pool.map(
-                    functools.partial(hash_file, on_chunk=on_chunk), present.values()
+                    functools.partial(
+                        hash_file, on_chunk=on_chunk), present.values()
                 ),
                 strict=True,
             )
@@ -723,7 +739,8 @@ def macos_wine_candidates() -> list[Path]:
         candidates.extend(wine for _, _, wine in heroic_bins)
     for app_dir in (Path("/Applications"), Path.home() / "Applications"):
         for name in ("Wine Stable.app", "Wine Staging.app", "Wine Devel.app"):
-            candidates.append(app_dir / name / "Contents/Resources/wine/bin/wine")
+            candidates.append(
+                app_dir / name / "Contents/Resources/wine/bin/wine")
     return candidates
 
 
@@ -824,7 +841,8 @@ def download_extractor(target: Path) -> None:
             temporary.write_bytes(response.read())
     except (urllib.error.URLError, OSError) as error:
         temporary.unlink(missing_ok=True)
-        raise UnfitError(f"cannot download {EXTRACTOR_URL}: {error}") from error
+        raise UnfitError(
+            f"cannot download {EXTRACTOR_URL}: {error}") from error
 
     actual = sha256_file(temporary)
     if actual != EXTRACTOR_SHA256:
@@ -864,7 +882,8 @@ def ensure_extractor(explicit: Path | None) -> Path:
             and not env_path
             and sha256_file(candidate) != EXTRACTOR_SHA256
         ):
-            LOGGER.warning("cached extractor failed its checksum, fetching it again")
+            LOGGER.warning(
+                "cached extractor failed its checksum, fetching it again")
             download_extractor(candidate)
         return candidate
     if explicit is not None or env_path:
@@ -1032,7 +1051,8 @@ def run_streaming(
     bar = progress.bar if progress is not None and progress.bar.enabled else None
     stop = threading.Event()
     watcher = (
-        threading.Thread(target=watch_progress, args=(progress, stop), daemon=True)
+        threading.Thread(target=watch_progress,
+                         args=(progress, stop), daemon=True)
         if bar is not None
         else None
     )
@@ -1056,7 +1076,8 @@ def run_streaming(
         if watcher is not None:
             watcher.start()
         try:
-            relay_output(process.stdout, log, bar=bar, echo=echo, on_line=on_line)
+            relay_output(process.stdout, log, bar=bar,
+                         echo=echo, on_line=on_line)
             returncode = process.wait()
         except KeyboardInterrupt:
             stop_process_group(process)
@@ -1070,7 +1091,7 @@ def run_streaming(
     return returncode
 
 
-def verify_bins(pack: PackFiles, bar: ProgressBar) -> VerifyReport:
+def verify_bins(pack: PackFiles, bar: ProgressBar, options: RunOptions) -> VerifyReport:
     """Verify the ``.bin`` volumes against the repack's bins manifest.
 
     Args:
@@ -1083,7 +1104,9 @@ def verify_bins(pack: PackFiles, bar: ProgressBar) -> VerifyReport:
     Raises:
         UnfitError: When the pack ships no volume checksums.
     """
-    if pack.volumes_manifest is None:
+    if options.generic_pack and pack.volumes_manifest is None:
+        return VerifyReport(total=len(pack.volumes), ok=list(pack.volumes))
+    elif pack.volumes_manifest is None:
         raise UnfitError(
             f"{pack.pack_dir.name} ships no volume checksums (DODI packs have "
             "none); nothing to check"
@@ -1097,7 +1120,8 @@ def verify_bins(pack: PackFiles, bar: ProgressBar) -> VerifyReport:
             f"  {entry.path}: MISMATCH (expected {entry.expected}, got {entry.actual})"
         )
     for relative in report.missing:
-        label = "missing (selective, ignored)" if is_selective(relative) else "MISSING"
+        label = "missing (selective, ignored)" if is_selective(
+            relative) else "MISSING"
         print(f"  {relative}: {label}")
     return report
 
@@ -1167,7 +1191,8 @@ def post_extract_verify(dest: Path, bar: ProgressBar) -> int:
     report = verify_against_manifest(dest, manifest, bar)
     print(f"verified {report.total} files: {describe_report(report)}")
     for entry in report.bad:
-        print(f"  BAD     {entry.path}: expected {entry.expected}, got {entry.actual}")
+        print(
+            f"  BAD     {entry.path}: expected {entry.expected}, got {entry.actual}")
     for relative in report.missing:
         print(f"  MISSING {relative}")
     return 0 if report.clean else 1
@@ -1192,7 +1217,8 @@ TOOL_NOISE = re.compile(
 )
 HPATCH_OPTION = re.compile(r"^-(?:m|s(?:-\d+[kmg]?)?)$", re.IGNORECASE)
 SYNC_TOOLS = frozenset({"countdown.exe"})
-WAIT_MARKER = re.compile(r'^if\s+not\s+exist\s+"?([^"\s]+)"?\s+goto\s', re.IGNORECASE)
+WAIT_MARKER = re.compile(
+    r'^if\s+not\s+exist\s+"?([^"\s]+)"?\s+goto\s', re.IGNORECASE)
 ECHO_REDIRECT = re.compile(r'>>?\s*"?([^"\s>]+)"?\s*$')
 TRASH_DIR = ".unfit-trash"
 SKIP_DIRS = frozenset({".fgtmp", TRASH_DIR})
@@ -1376,7 +1402,8 @@ def xdelta_operands(args: Sequence[str]) -> tuple[str, str, str]:
                 raise UnfitError(f"unsupported x.exe option {argument}")
             positional.append(argument)
     if not decode or source is None or len(positional) != 2:
-        raise UnfitError("x.exe is only supported as 'x.exe -d -s SOURCE PATCH OUT'")
+        raise UnfitError(
+            "x.exe is only supported as 'x.exe -d -s SOURCE PATCH OUT'")
     return source, positional[0], positional[1]
 
 
@@ -1400,7 +1427,8 @@ def hpatch_operands(args: Sequence[str]) -> tuple[str, str, str]:
         else:
             positional.append(argument)
     if len(positional) != 3:
-        raise UnfitError("x5.exe takes exactly 'OLD DIFF NEW' after its options")
+        raise UnfitError(
+            "x5.exe takes exactly 'OLD DIFF NEW' after its options")
     return positional[0], positional[1], positional[2]
 
 
@@ -1451,7 +1479,8 @@ def check_script_path(argument: str) -> None:
     """
     pure = PureWindowsPath(strip_placeholder(argument))
     if pure.drive or pure.root or ".." in pure.parts or not pure.parts:
-        raise UnfitError(f"path not allowed in a post-install script: {argument}")
+        raise UnfitError(
+            f"path not allowed in a post-install script: {argument}")
 
 
 def parse_step(text: str, origin: str) -> Step:
@@ -1480,7 +1509,8 @@ def parse_step(text: str, origin: str) -> Step:
             if not arg.startswith("/") and not is_placeholder_path(arg)
         )
         if any(char in arg for arg in targets for char in "*?"):
-            raise UnfitError(f"{origin}: wildcard deletes are not supported: {text}")
+            raise UnfitError(
+                f"{origin}: wildcard deletes are not supported: {text}")
         try:
             for target in targets:
                 check_script_path(target)
@@ -1555,7 +1585,8 @@ def check_echo(line: str, origin: str, markers: frozenset[str]) -> None:
     """
     match = ECHO_REDIRECT.search(line)
     if match and PureWindowsPath(match.group(1)).name.lower() not in markers:
-        raise UnfitError(f"{origin}: echo writes a file unfit does not replay: {line}")
+        raise UnfitError(
+            f"{origin}: echo writes a file unfit does not replay: {line}")
 
 
 def parse_chain_text(line: str, origin: str) -> list[Step]:
@@ -1612,14 +1643,16 @@ def parse_post_install_script(
         if not steps or (len(steps) == 1 and steps[0].tool in SYNC_TOOLS):
             continue
         if any(step.tool in SYNC_TOOLS for step in steps):
-            raise UnfitError(f"{origin}: unexpected wait inside a chain: {line}")
+            raise UnfitError(
+                f"{origin}: unexpected wait inside a chain: {line}")
         run_steps = [step for step in steps if step.tool == "run.exe"]
         if run_steps:
             if len(steps) != 1:
                 raise UnfitError(f"{origin}: run.exe inside a chain: {line}")
             batches.append(parse_run_list(steps[0], origin, scripts_root))
             continue
-        batches.append(Batch(origin, (Chain(origin, tuple(steps)),), parallel=False))
+        batches.append(
+            Batch(origin, (Chain(origin, tuple(steps)),), parallel=False))
     return batches
 
 
@@ -1640,7 +1673,8 @@ def parse_run_list(step: Step, origin: str, scripts_root: Path) -> Batch:
     lists = [arg for arg in step.args if is_placeholder_path(arg)]
     if len(lists) != 1:
         raise UnfitError(f"{origin}: cannot find the command list for run.exe")
-    list_path = resolve_case_insensitive(scripts_root, strip_placeholder(lists[0]))
+    list_path = resolve_case_insensitive(
+        scripts_root, strip_placeholder(lists[0]))
     if not list_path.is_file():
         raise UnfitError(f"{origin}: run.exe list {lists[0]} is missing")
     chains: list[Chain] = []
@@ -1726,7 +1760,8 @@ def find_post_install_scripts(root: Path) -> tuple[Path, list[Path]] | None:
         return None
     folders = {script.parent for script in found}
     if len(folders) > 1:
-        listing = ", ".join(str(item.relative_to(root)) for item in sorted(folders))
+        listing = ", ".join(str(item.relative_to(root))
+                            for item in sorted(folders))
         raise UnfitError(f"several post-install script folders: {listing}")
     folder = folders.pop()
     return folder.parent, found
@@ -1814,7 +1849,8 @@ def chain_folders(index: FileIndex, chain: Chain) -> set[str]:
         sets = [index.folders_holding(probe) for probe in probes]
     else:
         targets = [target for step in chain.steps for target in step.args]
-        sets = [found for found in map(index.folders_holding, targets) if found]
+        sets = [found for found in map(
+            index.folders_holding, targets) if found]
     return set.intersection(*sets) if sets else set()
 
 
@@ -1835,7 +1871,8 @@ def locate_chain(index: FileIndex, chain: Chain) -> str | None:
     folders = chain_folders(index, chain)
     if len(folders) > 1:
         listing = ", ".join(sorted(folder or "." for folder in folders))
-        raise UnfitError(f"{chain.origin}: inputs found in several folders: {listing}")
+        raise UnfitError(
+            f"{chain.origin}: inputs found in several folders: {listing}")
     return folders.pop() if folders else None
 
 
@@ -1879,7 +1916,8 @@ def windows_path(wine: Path, path: Path) -> str:
     )
     lines = result.stdout.strip().splitlines()
     if result.returncode != 0 or not lines:
-        raise UnfitError(f"winepath cannot map {path}: {result.stderr.strip()}")
+        raise UnfitError(
+            f"winepath cannot map {path}: {result.stderr.strip()}")
     return lines[-1].strip()
 
 
@@ -1915,7 +1953,8 @@ def raw_copy(source: Path, target: Path, options: Mapping[str, int]) -> None:
     """
     input_offset = options.get("ioff", 0)
     output_offset = options.get("ooff", 0)
-    remaining = options.get("ilen", max(source.stat().st_size - input_offset, 0))
+    remaining = options.get("ilen", max(
+        source.stat().st_size - input_offset, 0))
     target.touch(exist_ok=True)
     with source.open("rb") as reader, target.open("r+b") as writer:
         reader.seek(input_offset)
@@ -1923,7 +1962,8 @@ def raw_copy(source: Path, target: Path, options: Mapping[str, int]) -> None:
         while remaining > 0:
             chunk = reader.read(min(CHUNK_SIZE, remaining))
             if not chunk:
-                raise UnfitError(f"{source.name} is shorter than raw.exe expects")
+                raise UnfitError(
+                    f"{source.name} is shorter than raw.exe expects")
             writer.write(chunk)
             remaining -= len(chunk)
 
@@ -1956,7 +1996,8 @@ def run_tool(command: Sequence[str], cwd: Path, *, wine: bool) -> None:
             for line in lines
             if line.strip() and not TOOL_NOISE.match(line.strip())
         ][-3:]
-        tool = PureWindowsPath(command[1]).name if wine else Path(command[0]).name
+        tool = PureWindowsPath(
+            command[1]).name if wine else Path(command[0]).name
         raise UnfitError(
             f"{tool} exited with {result.returncode}: {' | '.join(output)}"
         )
@@ -1993,7 +2034,8 @@ class ChainRunner:
         root = self._context.root.resolve()
         absolute = resolved.resolve()
         if absolute != root and root not in absolute.parents:
-            raise UnfitError(f"post-install path leaves the destination: {argument}")
+            raise UnfitError(
+                f"post-install path leaves the destination: {argument}")
         return resolved
 
     def windows(self, path: Path) -> str:
@@ -2039,7 +2081,8 @@ class ChainRunner:
             self.delete(step.args)
         elif step.tool == "raw.exe":
             positional, options = raw_options(step.args)
-            raw_copy(self.path(positional[0]), self.path(positional[1]), options)
+            raw_copy(self.path(positional[0]),
+                     self.path(positional[1]), options)
         elif step.tool == "fgpack.exe":
             source, target = (self.path(arg) for arg in step.args)
             run_tool(
@@ -2102,7 +2145,8 @@ class ChainRunner:
         Raises:
             UnfitError: When the patch does not apply.
         """
-        source, patch, output = (self.path(arg) for arg in xdelta_operands(step.args))
+        source, patch, output = (self.path(arg)
+                                 for arg in xdelta_operands(step.args))
         command = [str(self._context.xdelta), "-f", "-d", "-s"]
         command += [str(source), str(patch), str(output)]
         run_tool(command, self._cwd, wine=False)
@@ -2346,7 +2390,8 @@ def replay_build_scripts(dest: Path, wine: Path, *, workers: int | None = None) 
             f"patches. Install xdelta3, then run: {rerun}"
         )
     names = ", ".join(script.name for script in scripts)
-    print(f"post-install: replaying {names} from {scripts_root.relative_to(dest)}")
+    print(
+        f"post-install: replaying {names} from {scripts_root.relative_to(dest)}")
     try:
         windows_root = windows_path(wine, dest)
     except UnfitError as error:
@@ -2438,11 +2483,13 @@ def decode_lzma1(payload: bytes) -> bytes:
         "pb": props // 45,
         "dict_size": dict_size,
     }
-    decompressor = lzma.LZMADecompressor(lzma.FORMAT_RAW, filters=[lzma_filter])
+    decompressor = lzma.LZMADecompressor(
+        lzma.FORMAT_RAW, filters=[lzma_filter])
     try:
         return decompressor.decompress(payload[LZMA_PROPS_SIZE:])
     except lzma.LZMAError as error:
-        raise UnfitError(f"setup header does not decompress: {error}") from error
+        raise UnfitError(
+            f"setup header does not decompress: {error}") from error
 
 
 def read_setup_header(setup: Path) -> bytes:
@@ -2464,24 +2511,28 @@ def read_setup_header(setup: Path) -> bytes:
         raise UnfitError(f"{setup.name} has no Inno Setup loader table")
     fields = SETUP_LOADER_FIELDS.unpack_from(data, fields_at)
     version, offset0, table_crc = fields[0], fields[5], fields[7]
-    if version != 1 or zlib.crc32(data[table : fields_at + 28]) != table_crc:
-        raise UnfitError(f"{setup.name} has an unsupported Inno Setup loader table")
+    if version != 1 or zlib.crc32(data[table: fields_at + 28]) != table_crc:
+        raise UnfitError(
+            f"{setup.name} has an unsupported Inno Setup loader table")
     if not data.startswith(SETUP_DATA_MAGIC, offset0):
-        raise UnfitError(f"{setup.name} has no setup data where its loader points")
+        raise UnfitError(
+            f"{setup.name} has no setup data where its loader points")
     position = offset0 + SETUP_ID_SIZE
-    header_crc, stored_size, compressed = SETUP_BLOCK_HEADER.unpack_from(data, position)
-    sizes = data[position + 4 : position + SETUP_BLOCK_HEADER.size]
+    header_crc, stored_size, compressed = SETUP_BLOCK_HEADER.unpack_from(
+        data, position)
+    sizes = data[position + 4: position + SETUP_BLOCK_HEADER.size]
     start = position + SETUP_BLOCK_HEADER.size
-    block = data[start : start + stored_size]
+    block = data[start: start + stored_size]
     if zlib.crc32(sizes) != header_crc or len(block) != stored_size:
         raise UnfitError(f"{setup.name}: setup header is damaged")
     payload = bytearray()
     for offset in range(0, stored_size, SETUP_CHUNK_SIZE + SETUP_CHUNK_CRC.size):
         (chunk_crc,) = SETUP_CHUNK_CRC.unpack_from(block, offset)
         chunk_start = offset + SETUP_CHUNK_CRC.size
-        chunk = block[chunk_start : chunk_start + SETUP_CHUNK_SIZE]
+        chunk = block[chunk_start: chunk_start + SETUP_CHUNK_SIZE]
         if zlib.crc32(chunk) != chunk_crc:
-            raise UnfitError(f"{setup.name}: setup header chunk fails its checksum")
+            raise UnfitError(
+                f"{setup.name}: setup header chunk fails its checksum")
         payload += chunk
     return decode_lzma1(bytes(payload)) if compressed else bytes(payload)
 
@@ -2500,7 +2551,7 @@ def literal_type(code: bytes) -> bytes | None:
     for match in IFPS_TMP_LITERAL.finditer(code):
         start = match.start() - 9
         if start >= 0 and code[start] == IFPS_CONSTANT:
-            types[code[start + 1 : start + 5]] += 1
+            types[code[start + 1: start + 5]] += 1
     return types.most_common(1)[0][0] if types else None
 
 
@@ -2527,7 +2578,7 @@ def installer_literals(header: bytes) -> list[str]:
     position = 0
     while match := pattern.search(code, position):
         (length,) = struct.unpack("<I", match.group(1))
-        body = code[match.end() : match.end() + length]
+        body = code[match.end(): match.end() + length]
         is_text = len(body) == length and not CONTROL_BYTES.search(body)
         if 0 < length <= MAX_LITERAL_SIZE and is_text:
             literals.append(body.decode("cp1252", errors="replace"))
@@ -2555,19 +2606,21 @@ def parse_installer_command(
             arguments use anything but the tool and ``del``.
     """
     tool = PureWindowsPath(literals[index]).name.lower()
-    window = literals[index - 2 : index + 3]
+    window = literals[index - 2: index + 3]
     if index < 2 or len(window) != 5 or window[4].lower() != "{cmd}":
         raise UnfitError(f"{origin}: {tool} is not run in the expected way")
     folder = INSTALLER_WORKDIR.match(window[0])
     if folder is None:
-        raise UnfitError(f"{origin}: {tool} runs outside the game folder: {window[0]}")
+        raise UnfitError(
+            f"{origin}: {tool} runs outside the game folder: {window[0]}")
     workdir = folder.group(1) or ""
     text = f"{tool} {window[3]}"
     try:
         if workdir:
             check_script_path(workdir)
         if "{" in window[3]:
-            raise UnfitError("Inno Setup constants in arguments are not supported")
+            raise UnfitError(
+                "Inno Setup constants in arguments are not supported")
         parts = split_and_chain(text)
         step = Step(tool, tuple(split_cmd_words(parts[0])[1:]))
         files = step_files(step)
@@ -2606,7 +2659,8 @@ def parse_installer_commands(
             continue
         tool = match.group(1).lower()
         if tool not in INSTALLER_TOOLS:
-            in_game = index >= 2 and INSTALLER_WORKDIR.match(literals[index - 2])
+            in_game = index >= 2 and INSTALLER_WORKDIR.match(
+                literals[index - 2])
             if in_game and tool not in others:
                 others.append(tool)
             continue
@@ -2676,14 +2730,16 @@ def unpack_installer_tools(
     """
     if not remove_tree(staging):
         raise UnfitError(f"cannot clear {staging}")
-    command = [innoextract, "--extract", "--silent", "--output-dir", str(staging)]
+    command = [innoextract, "--extract",
+               "--silent", "--output-dir", str(staging)]
     for name in names:
         command += ["--include", f"tmp/{name}"]
     run_tool([*command, str(setup)], setup.parent, wine=False)
     folder = staging / "tmp"
     for name in names:
         if not resolve_case_insensitive(folder, name).is_file():
-            raise UnfitError(f"innoextract did not unpack {name} from {setup.name}")
+            raise UnfitError(
+                f"innoextract did not unpack {name} from {setup.name}")
     return folder
 
 
@@ -2737,7 +2793,8 @@ def read_installer_commands(setup: Path) -> list[InstallerCommand] | None:
         return None
     commands, others = parse_installer_commands(installer_literals(header))
     for tool in others:
-        LOGGER.warning("%s also runs %s, which unfit does not replay", setup.name, tool)
+        LOGGER.warning(
+            "%s also runs %s, which unfit does not replay", setup.name, tool)
     return commands
 
 
@@ -2767,12 +2824,14 @@ def replay_installer_commands(dest: Path, wine: Path, setup: Path) -> int:
         return 0
     innoextract = shutil.which("innoextract")
     if innoextract is None:
-        rerun = shlex.join(["unfit", "--finish", str(setup.parent), "-d", str(dest)])
+        rerun = shlex.join(
+            ["unfit", "--finish", str(setup.parent), "-d", str(dest)])
         raise UnfitError(
             f"innoextract is missing; {setup.name} rebuilds files with helpers it "
             f"carries. Install innoextract, then run: {rerun}"
         )
-    print(f"post-install: replaying {len(commands)} command(s) from {setup.name}")
+    print(
+        f"post-install: replaying {len(commands)} command(s) from {setup.name}")
     names = sorted(
         {
             step.tool
@@ -2791,14 +2850,16 @@ def replay_installer_commands(dest: Path, wine: Path, setup: Path) -> int:
             wine=wine,
             xdelta=Path("xdelta3"),
             windows_root=windows_path(wine, dest),
-            installer_tools=unpack_installer_tools(innoextract, setup, staging, names),
+            installer_tools=unpack_installer_tools(
+                innoextract, setup, staging, names),
         )
         for command in commands:
             workdir = place_installer_inputs(dest, command)
             if workdir is None:
                 tally.skipped += 1
                 continue
-            print(f"  {command.origin}: {command.chain.steps[0].tool}", flush=True)
+            print(
+                f"  {command.origin}: {command.chain.steps[0].tool}", flush=True)
             trash = trash_root / command.origin.replace(" ", "-")
             ChainRunner(context, workdir, trash).run(command.chain)
             tally.ran += 1
@@ -2845,7 +2906,7 @@ def confirm_overwrite(dest: Path, *, overwrite: bool) -> None:
         raise UnfitError(f"destination is not empty: {dest} (use --overwrite)")
 
 
-def log_path_for(pack: PackFiles) -> Path:
+def log_path_for(pack_dir: Path) -> Path:
     """Build a timestamped log file path for this run.
 
     Args:
@@ -2855,10 +2916,10 @@ def log_path_for(pack: PackFiles) -> Path:
         A path under the state folder's ``logs``.
     """
     stamp = time.strftime("%Y%m%d-%H%M%S")
-    return STATE_DIR / "logs" / f"{stamp}-{derive_dest_name(pack.pack_dir)[:40]}.log"
+    return STATE_DIR / "logs" / f"{stamp}-{derive_dest_name(pack_dir)[:40]}.log"
 
 
-def run_check(pack: PackFiles, bar: ProgressBar) -> int:
+def run_check(pack: PackFiles, bar: ProgressBar, options: RunOptions) -> int:
     """Verify the ``.bin`` volumes and report the result.
 
     Args:
@@ -2868,7 +2929,7 @@ def run_check(pack: PackFiles, bar: ProgressBar) -> int:
     Returns:
         0 when every required volume matched, 1 otherwise.
     """
-    report = verify_bins(pack, bar)
+    report = verify_bins(pack, bar, options)
     print(f"bins: {describe_report(report, selective_missing=True)}")
     return 1 if report.bad or required_missing(report) else 0
 
@@ -2883,7 +2944,8 @@ def print_dry_run(pack: PackFiles, tools: Toolchain, dest: Path) -> None:
     """
     source = extractor_dir(pack)
     command = build_extract_command(
-        tools, source, dest, ExtractFlags(skip_bin_check=True, skip_verify=True)
+        tools, source, dest, ExtractFlags(
+            skip_bin_check=True, skip_verify=True)
     )
     if pack.volumes_manifest is None:
         print(f"would not verify {len(pack.volumes)} volume(s): no checksums")
@@ -2893,7 +2955,8 @@ def print_dry_run(pack: PackFiles, tools: Toolchain, dest: Path) -> None:
             f"against {pack.volumes_manifest}"
         )
     if source != pack.pack_dir:
-        print(f"would link the volumes as *{EXTRACTOR_VOLUME_SUFFIX} in {source}")
+        print(
+            f"would link the volumes as *{EXTRACTOR_VOLUME_SUFFIX} in {source}")
     print(f"would run: {shlex.join(command)}")
     if dest.exists() and any(dest.iterdir()):
         print("note: destination is not empty, a real run needs --overwrite")
@@ -3091,7 +3154,8 @@ class ExtractSession:
             only=only,
         )
         tools = dataclasses.replace(self.tools, extractor=extractor)
-        command = build_extract_command(tools, self.source, self.options.dest, flags)
+        command = build_extract_command(
+            tools, self.source, self.options.dest, flags)
         return run_streaming(
             command,
             self.options.log_path,
@@ -3138,13 +3202,14 @@ def retry_with_tools(
         remove_tree(staging)
     if still_failed:
         LOGGER.error(
-            "still failing with the installer tools: %s", ", ".join(still_failed)
+            "still failing with the installer tools: %s", ", ".join(
+                still_failed)
         )
         return 1
     return 0
 
 
-def check_volumes(pack: PackFiles, bar: ProgressBar) -> None:
+def check_volumes(pack: PackFiles, bar: ProgressBar, options: RunOptions) -> None:
     """Verify the volumes before unpacking, when the pack ships checksums.
 
     Args:
@@ -3160,7 +3225,7 @@ def check_volumes(pack: PackFiles, bar: ProgressBar) -> None:
             "while unpacking"
         )
         return
-    report = verify_bins(pack, bar)
+    report = verify_bins(pack, bar, options)
     print(f"bins: {describe_report(report, selective_missing=True)}")
     if report.bad:
         raise UnfitError(
@@ -3186,7 +3251,8 @@ def measure_unpacked_size(source: Path, tools: Toolchain, log_path: Path) -> int
         UnfitError: When the listing fails or reports nothing.
     """
     listing: list[str] = []
-    command = build_extract_command(tools, source, None, ExtractFlags(list_only=True))
+    command = build_extract_command(
+        tools, source, None, ExtractFlags(list_only=True))
     code = run_streaming(command, log_path, echo=False, on_line=listing.append)
     total = parse_unpacked_bytes("".join(listing))
     if code != 0 or total <= 0:
@@ -3230,7 +3296,8 @@ def unpack_volumes(session: ExtractSession) -> int:
     with ArcIniCatcher(dest) as catcher:
         code = session.unpack(session.tools.extractor, (), failed)
     tool_dirs = (
-        find_tool_dirs(dest, parse_arc_tool_dirs(catcher.text)) if catcher.text else []
+        find_tool_dirs(dest, parse_arc_tool_dirs(
+            catcher.text)) if catcher.text else []
     )
     if failed and tool_dirs:
         code = retry_with_tools(session, failed, tool_dirs)
@@ -3300,8 +3367,8 @@ def run_extract(
     Raises:
         UnfitError: When the volumes, listing or free space rule out unpacking.
     """
-    if not options.skip_md5:
-        check_volumes(pack, bar)
+    if not (options.skip_md5 or options.generic_pack):
+        check_volumes(pack, bar, options)
     with extractor_source(pack) as source:
         total = measure_unpacked_size(source, tools, options.log_path)
         ensure_free_space(options.dest, total)
@@ -3395,6 +3462,9 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         "--list", action="store_true", help="only list archive contents"
     )
     parser.add_argument(
+        "--generic", action="store_true", help="expect generic .bin volumes without md5 sums"
+    )
+    parser.add_argument(
         "--skip-md5", action="store_true", help="do not verify the .bin volumes"
     )
     parser.add_argument(
@@ -3419,7 +3489,8 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser.add_argument(
         "--overwrite", action="store_true", help="allow a non-empty destination"
     )
-    parser.add_argument("--extractor", type=Path, help="path to fitgirl-extractor.exe")
+    parser.add_argument("--extractor", type=Path,
+                        help="path to fitgirl-extractor.exe")
     parser.add_argument("--wine", type=Path, help="path to a wine binary")
     parser.add_argument(
         "--no-progress", action="store_true", help="disable progress rendering"
@@ -3462,6 +3533,25 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
     bar = ProgressBar(enabled=not args.no_progress and sys.stderr.isatty())
 
+    dest = (
+        (args.dest or (Path.home() / "Games" /
+         derive_dest_name(args.pack_dir.expanduser().resolve())))
+        .expanduser()
+        .resolve()
+    )
+    check_windows_ansi(dest)
+    log_path = log_path_for(args.pack_dir)
+    options = RunOptions(
+        dest=dest,
+        log_path=log_path,
+        generic_pack=args.generic,
+        skip_md5=args.skip_md5,
+        skip_verify=args.skip_verify,
+        skip_post_install=args.no_post_install,
+        verbose=args.verbose,
+        echo=not args.quiet,
+    )
+
     try:
         if args.finish:
             source = args.pack_dir.expanduser().resolve()
@@ -3476,43 +3566,31 @@ def main(argv: Sequence[str] | None = None) -> int:
                 setup=setup,
                 skip_verify=args.skip_verify,
             )
-        pack = find_pack_files(args.pack_dir.expanduser().resolve())
+        pack = find_pack_files(args.pack_dir.expanduser().resolve(), options)
         if args.check:
-            return run_check(pack, bar)
+            return run_check(pack, bar, options)
 
-        tools = Toolchain(detect_wine(args.wine), ensure_extractor(args.extractor))
-        log_path = log_path_for(pack)
+        tools = Toolchain(detect_wine(args.wine),
+                          ensure_extractor(args.extractor))
         check_windows_ansi(extractor_dir(pack))
         if args.list:
             return run_list(
                 pack, tools, log_path, verbose=args.verbose, echo=not args.quiet
             )
 
-        dest = (
-            (args.dest or (Path.home() / "Games" / derive_dest_name(pack.pack_dir)))
-            .expanduser()
-            .resolve()
-        )
-        check_windows_ansi(dest)
-
         if args.dry_run:
             print_dry_run(pack, tools, dest)
             return 0
+
+        if args.generic:
+            print('\033[1m\033[33mWARNING\033[0m: generic pack unpacking might fail because of any tiny incompartibility. Use at your own risk.')
 
         check_destination(pack.pack_dir, dest, overwrite=args.overwrite)
 
         return run_extract(
             pack,
             tools,
-            RunOptions(
-                dest=dest,
-                log_path=log_path,
-                skip_md5=args.skip_md5,
-                skip_verify=args.skip_verify,
-                skip_post_install=args.no_post_install,
-                verbose=args.verbose,
-                echo=not args.quiet,
-            ),
+            options,
             bar,
         )
     except (UnfitError, OSError) as error:
