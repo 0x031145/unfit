@@ -147,7 +147,9 @@ class RunOptions:
 
     dest: Path
     log_path: Path
-    generic_pack: bool = False
+    fitgirl: bool = False
+    dodi: bool = False
+    generic: bool = False
     skip_md5: bool = False
     skip_verify: bool = False
     skip_post_install: bool = False
@@ -363,25 +365,27 @@ def find_pack_files(pack_dir: Path, options: RunOptions) -> PackFiles:
         UnfitError: If the folder is not a recognisable FitGirl or DODI repack.
     """
     setup = find_setup(pack_dir)
-    bins = tuple(
-        sorted(path for path in pack_dir.glob(
-            FITGIRL_VOLUME_GLOB) if path.is_file())
-    )
-    if bins:
-        manifests = sorted((pack_dir / "MD5").glob("*.md5"))
-        if not manifests:
-            raise UnfitError(f"no MD5/*.md5 manifest in {pack_dir}")
-        return PackFiles(pack_dir, setup, bins, manifests[0])
-    dodi = tuple(
-        sorted(
-            path
-            for path in pack_dir.iterdir()
-            if path.suffix.lower() == DODI_VOLUME_SUFFIX and path.is_file()
+    if options.fitgirl or (not options.dodi and not options.generic):
+        bins = tuple(
+            sorted(path for path in pack_dir.glob(
+                FITGIRL_VOLUME_GLOB) if path.is_file())
         )
-    )
-    if dodi:
-        return PackFiles(pack_dir, setup, dodi, None)
-    if options.generic_pack:
+        if bins:
+            manifests = sorted((pack_dir / "MD5").glob("*.md5"))
+            if not manifests:
+                raise UnfitError(f"no MD5/*.md5 manifest in {pack_dir}")
+            return PackFiles(pack_dir, setup, bins, manifests[0])
+    if options.dodi or (not options.fitgirl and not options.generic):
+        dodi = tuple(
+            sorted(
+                path
+                for path in pack_dir.iterdir()
+                if path.suffix.lower() == DODI_VOLUME_SUFFIX and path.is_file()
+            )
+        )
+        if dodi:
+            return PackFiles(pack_dir, setup, dodi, None)
+    if options.generic:
         generic = tuple(
             sorted(
                 path
@@ -1104,7 +1108,7 @@ def verify_bins(pack: PackFiles, bar: ProgressBar, options: RunOptions) -> Verif
     Raises:
         UnfitError: When the pack ships no volume checksums.
     """
-    if options.generic_pack and pack.volumes_manifest is None:
+    if options.generic and pack.volumes_manifest is None:
         return VerifyReport(total=len(pack.volumes), ok=list(pack.volumes))
     elif pack.volumes_manifest is None:
         raise UnfitError(
@@ -3367,7 +3371,7 @@ def run_extract(
     Raises:
         UnfitError: When the volumes, listing or free space rule out unpacking.
     """
-    if not (options.skip_md5 or options.generic_pack):
+    if not (options.skip_md5 or options.generic):
         check_volumes(pack, bar, options)
     with extractor_source(pack) as source:
         total = measure_unpacked_size(source, tools, options.log_path)
@@ -3451,7 +3455,7 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         ),
     )
     parser.add_argument(
-        "-d", "--dest", type=Path, help="where to unpack (default: ~/Games/<name>)"
+        "-o", "--dest", type=Path, help="where to unpack (default: ~/Games/<name>)"
     )
     parser.add_argument(
         "--check",
@@ -3462,7 +3466,13 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         "--list", action="store_true", help="only list archive contents"
     )
     parser.add_argument(
-        "--generic", action="store_true", help="expect generic .bin volumes without md5 sums"
+        "-f", "--fitgirl", action="store_true", help="force FitGirl mode"
+    )
+    parser.add_argument(
+        "-d", "--dodi", action="store_true", help="force DODI mode"
+    )
+    parser.add_argument(
+        "-g", "--generic", action="store_true", help="force generic .bin volumes without md5 sums mode"
     )
     parser.add_argument(
         "--skip-md5", action="store_true", help="do not verify the .bin volumes"
@@ -3544,7 +3554,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     options = RunOptions(
         dest=dest,
         log_path=log_path,
-        generic_pack=args.generic,
+        fitgirl=args.fitgirl,
+        dodi=args.dodi,
+        generic=args.generic,
         skip_md5=args.skip_md5,
         skip_verify=args.skip_verify,
         skip_post_install=args.no_post_install,
