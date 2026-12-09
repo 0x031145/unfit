@@ -3086,6 +3086,57 @@ def parse_arc_tool_dirs(text: str) -> set[str]:
     return folders
 
 
+def parse_arc_tool_files(text: str) -> set[str]:
+    r"""Programs that arc.ini runs by bare name (``rpf.exe``, ``xtool.exe``).
+
+    A pack can ship such a program in a volume of its own, the same way it ships
+    a tool folder. Whether one is a tool or just a Wine built-in is decided by
+    :func:`find_tool_files`, which looks for the file in the unpacked folder.
+
+    Args:
+        text: Content of ``arc.ini``.
+
+    Returns:
+        Program names without a folder part, as written.
+    """
+    names: set[str] = set()
+    for match in UNPACK_COMMAND.finditer(text):
+        program = PureWindowsPath(match.group(1).strip('"'))
+        if program.drive or program.root or len(program.parts) != 1:
+            continue
+        names.add(program.name)
+    return names
+
+
+def find_tool_files(dest: Path, names: set[str]) -> list[Path]:
+    """Unpacked top-level files that arc.ini runs as tools.
+
+    A file that ``_Redist/fitgirl.md5`` lists belongs to the game and is never
+    treated as a tool. A name without an extension also matches ``name.exe``,
+    the way Wine resolves it.
+
+    Args:
+        dest: Unpacked folder.
+        names: Program names from :func:`parse_arc_tool_files`.
+
+    Returns:
+        Matching files, sorted.
+    """
+    wanted = {name.lower() for name in names}
+    wanted |= {f"{name}.exe" for name in wanted if "." not in name}
+    if not wanted or not dest.is_dir():
+        return []
+    manifest = destination_manifest(dest) or {}
+    owned = {PurePosixPath(path).parts[0].lower() for path in manifest}
+    return sorted(
+        entry
+        for entry in dest.iterdir()
+        if entry.is_file()
+        and entry.name.lower() in wanted
+        and entry.name.lower() not in owned
+    )
+
+
 def find_tool_dirs(dest: Path, names: set[str]) -> list[Path]:
     """Unpacked top-level folders that arc.ini uses as tool folders.
 
@@ -3113,22 +3164,42 @@ def find_tool_dirs(dest: Path, names: set[str]) -> list[Path]:
     )
 
 
-def remove_tool_dirs(dest: Path, tool_dirs: Sequence[Path]) -> None:
-    """Delete installer tool folders from the game folder.
+def remove_tool_file(path: Path) -> bool:
+    """Delete a tool file, logging instead of hiding a failure.
+
+    Args:
+        path: File to delete; a missing file counts as removed.
+
+    Returns:
+        True when the file is gone.
+    """
+    try:
+        path.unlink(missing_ok=True)
+    except OSError as error:
+        LOGGER.warning("could not remove %s: %s", path, error)
+        return False
+    return True
+
+
+def remove_tool_dirs(
+    dest: Path, tool_dirs: Sequence[Path], tool_files: Sequence[Path] = ()
+) -> None:
+    """Delete installer tool folders and files from the game folder.
 
     Only done when ``_Redist/fitgirl.md5`` exists, since that is what shows
-    the folders are not part of the game.
+    they are not part of the game.
 
     Args:
         dest: Unpacked folder.
         tool_dirs: Folders from :func:`find_tool_dirs`.
+        tool_files: Files from :func:`find_tool_files`.
     """
-    if not tool_dirs or destination_manifest(dest) is None:
+    if not (tool_dirs or tool_files) or destination_manifest(dest) is None:
         return
-    removed = [folder for folder in tool_dirs if remove_tree(folder)]
+    removed = [f"{folder.name}\\" for folder in tool_dirs if remove_tree(folder)]
+    removed += [file.name for file in tool_files if remove_tool_file(file)]
     if removed:
-        names = ", ".join(f"{folder.name}\\" for folder in removed)
-        print(f"removed installer tools {names} from the game folder")
+        print(f"removed installer tools {', '.join(removed)} from the game folder")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -3175,14 +3246,18 @@ class ExtractSession:
 
 
 def retry_with_tools(
-    session: ExtractSession, failed: Sequence[str], tool_dirs: Sequence[Path]
+    session: ExtractSession,
+    failed: Sequence[str],
+    tool_dirs: Sequence[Path],
+    tool_files: Sequence[Path] = (),
 ) -> int:
-    """Unpack failed volumes again, with the tool folders next to the extractor.
+    """Unpack failed volumes again, with the tools next to the extractor.
 
     Args:
         session: The extraction run.
         failed: Volumes that failed the first time.
         tool_dirs: Unpacked tool folders that arc.ini runs programs from.
+        tool_files: Unpacked tool programs that arc.ini runs by bare name.
 
     Returns:
         0 when every retried volume unpacked, 1 otherwise.
@@ -3194,13 +3269,17 @@ def retry_with_tools(
     if not remove_tree(staging):
         raise UnfitError(f"cannot clear {staging} for the retry")
     staging.mkdir()
-    names = ", ".join(f"{folder.name}\\" for folder in tool_dirs)
+    names = ", ".join(
+        [f"{folder.name}\\" for folder in tool_dirs] + [f.name for f in tool_files]
+    )
     still_failed: list[str] = []
     try:
         extractor = staging / session.tools.extractor.name
         shutil.copy2(session.tools.extractor, extractor)
         for folder in tool_dirs:
             shutil.copytree(folder, staging / folder.name)
+        for file in tool_files:
+            shutil.copy2(file, staging / file.name)
         for volume in failed:
             print(f"retrying {volume} with the installer tools {names}")
             again: list[str] = []
@@ -3335,18 +3414,18 @@ def unpack_volumes(session: ExtractSession) -> int:
     failed: list[str] = []
     with ArcIniCatcher(dest) as catcher:
         code = session.unpack(session.tools.extractor, (), failed)
-    tool_dirs = (
-        find_tool_dirs(dest, parse_arc_tool_dirs(catcher.text)) if catcher.text else []
-    )
-    if failed and tool_dirs:
-        code = retry_with_tools(session, failed, tool_dirs)
+    text = catcher.text or ""
+    tool_dirs = find_tool_dirs(dest, parse_arc_tool_dirs(text)) if text else []
+    tool_files = find_tool_files(dest, parse_arc_tool_files(text)) if text else []
+    if failed and (tool_dirs or tool_files):
+        code = retry_with_tools(session, failed, tool_dirs, tool_files)
     elif failed:
         LOGGER.warning(
-            "no installer tool folders from arc.ini were unpacked, "
+            "no installer tools from arc.ini were unpacked, "
             "so the failed volume(s) were not retried"
         )
     if code == 0:
-        remove_tool_dirs(dest, tool_dirs)
+        remove_tool_dirs(dest, tool_dirs, tool_files)
     else:
         LOGGER.error("extractor exited with code %s", code)
     return code
