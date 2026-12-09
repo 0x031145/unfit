@@ -132,6 +132,44 @@ def test_plan_root_fixups_ignores_wrong_content(tmp_path: Path) -> None:
     assert unfit.plan_root_fixups(tmp_path, manifest) == []
 
 
+def test_plan_root_fixups_finds_a_folder_dropped_above_its_subfolder(
+    tmp_path: Path,
+) -> None:
+    payload = b"texture data"
+    digest = hashlib.md5(payload).hexdigest()
+    make_file(tmp_path / "data/ttdb/a.pak", payload)
+    manifest = {"game/data/ttdb/a.pak": digest, "game/data/ttdb/b.pak": "2" * 32}
+
+    moves = unfit.plan_root_fixups(tmp_path, manifest)
+
+    assert moves == [
+        unfit.Move(
+            source=tmp_path / "data/ttdb/a.pak",
+            target=tmp_path / "game/data/ttdb/a.pak",
+        )
+    ]
+
+
+def test_plan_root_fixups_ignores_a_file_that_exists_with_other_case(
+    tmp_path: Path,
+) -> None:
+    payload = b"runners"
+    make_file(tmp_path / "data/runners.json", payload)
+    manifest = {"Data/runners.json": hashlib.md5(payload).hexdigest()}
+    assert unfit.plan_root_fixups(tmp_path, manifest) == []
+
+
+def test_verify_against_manifest_matches_names_ignoring_case(tmp_path: Path) -> None:
+    payload = b"runners"
+    make_file(tmp_path / "data/runners.json", payload)
+    manifest = {"Data/runners.json": hashlib.md5(payload).hexdigest()}
+
+    report = unfit.verify_against_manifest(tmp_path, manifest)
+
+    assert report.ok == ["Data/runners.json"]
+    assert report.clean
+
+
 def test_apply_moves_creates_parents(tmp_path: Path) -> None:
     source = make_file(tmp_path / "a.nup", b"x")
     target = tmp_path / "games/sub/a.nup"

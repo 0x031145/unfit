@@ -520,6 +520,39 @@ class ByteProgress:
         self._bar.render(done, self._total, self._label, self._start)
 
 
+def find_ignoring_case(root: Path, relative: str) -> Path | None:
+    """Locate ``relative`` under ``root`` the way Windows would, ignoring case.
+
+    The extractor runs under Wine, which matches names without regard to case,
+    so one folder can be created as ``data`` while the checksum list spells it
+    ``Data``.
+
+    Args:
+        root: Folder the path is relative to.
+        relative: Path with ``/`` separators, as in the checksum list.
+
+    Returns:
+        The existing path, or None when some component has no match.
+    """
+    path = root
+    for part in PurePosixPath(relative).parts:
+        candidate = path / part
+        if not candidate.exists():
+            try:
+                matches = [
+                    entry
+                    for entry in path.iterdir()
+                    if entry.name.lower() == part.lower()
+                ]
+            except OSError:
+                return None
+            if not matches:
+                return None
+            candidate = matches[0]
+        path = candidate
+    return path
+
+
 def verify_against_manifest(
     root: Path,
     manifest: Mapping[str, str],
@@ -538,11 +571,11 @@ def verify_against_manifest(
     Returns:
         Which entries matched, differed or were missing.
     """
-    present = {
-        relative: root / relative
-        for relative in manifest
-        if (root / relative).is_file()
-    }
+    present: dict[str, Path] = {}
+    for relative in manifest:
+        found = find_ignoring_case(root, relative)
+        if found is not None and found.is_file():
+            present[relative] = found
     total = sum(path.stat().st_size for path in present.values())
     progress = (
         ByteProgress(bar, total, "verifying")
@@ -594,7 +627,11 @@ def describe_report(report: VerifyReport, *, optional_missing: bool = False) -> 
 
 
 def plan_root_fixups(root: Path, manifest: Mapping[str, str]) -> list[Move]:
-    """Find manifest files that unpacked to the root instead of their subfolder.
+    """Find manifest files that unpacked above their subfolder.
+
+    The extractor can drop a pack's folders in the root while the checksum list
+    puts them under a subfolder, so ``game/data/a.pak`` may sit at ``data/a.pak``
+    or at ``a.pak``. Each shorter tail of the path is tried.
 
     Only files whose digest matches the manifest are proposed, so a move can
     never place wrong data.
@@ -608,15 +645,17 @@ def plan_root_fixups(root: Path, manifest: Mapping[str, str]) -> list[Move]:
     """
     moves: list[Move] = []
     for relative, expected in sorted(manifest.items()):
+        if find_ignoring_case(root, relative) is not None:
+            continue
         target = root / relative
-        if target.exists():
-            continue
-        source = root / PurePosixPath(relative).name
-        if not source.is_file() or source == target:
-            continue
-        if hash_file(source) != expected:
-            continue
-        moves.append(Move(source, target))
+        parts = PurePosixPath(relative).parts
+        for start in range(1, len(parts)):
+            source = root.joinpath(*parts[start:])
+            if not source.is_file() or source == target:
+                continue
+            if hash_file(source) == expected:
+                moves.append(Move(source, target))
+                break
     return moves
 
 
