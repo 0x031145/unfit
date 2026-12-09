@@ -71,15 +71,25 @@ raise SystemExit(code)
 """
 
 
-@pytest.fixture
-def run_unfit(
+# The same repack, but the tool is a bare program name in arc.ini
+# (``rpf.exe``) that fg-02.bin unpacks into the game folder root.
+FAKE_WINE_LOOSE = (
+    FAKE_WINE.replace("tools\\\\xtool.exe decode", "rpf.exe decode")
+    .replace('(dest / "tools").mkdir(exist_ok=True)\n        ', "")
+    .replace('(dest / "tools/xtool.exe")', '(dest / "rpf.exe")')
+    .replace('(extractor.parent / "tools/xtool.exe")', '(extractor.parent / "rpf.exe")')
+)
+
+
+def make_runner(
     make_pack: Callable[[str, Sequence[str]], Path],
     make_wine: Callable[[str], Path],
     extractor_stub: Path,
+    wine_script: str,
 ) -> Callable[[Path], int]:
     """Return a runner for unfit on a two-volume pack with the fakes."""
     pack = make_pack("Tool Game [FitGirl Repack]", ["fg-01.bin", "fg-02.bin"])
-    wine = make_wine(FAKE_WINE)
+    wine = make_wine(wine_script)
 
     def run(dest: Path) -> int:
         return unfit.main(
@@ -96,6 +106,26 @@ def run_unfit(
         )
 
     return run
+
+
+@pytest.fixture
+def run_unfit(
+    make_pack: Callable[[str, Sequence[str]], Path],
+    make_wine: Callable[[str], Path],
+    extractor_stub: Path,
+) -> Callable[[Path], int]:
+    """Return a runner for the pack whose tool lives in a folder."""
+    return make_runner(make_pack, make_wine, extractor_stub, FAKE_WINE)
+
+
+@pytest.fixture
+def run_unfit_loose(
+    make_pack: Callable[[str, Sequence[str]], Path],
+    make_wine: Callable[[str], Path],
+    extractor_stub: Path,
+) -> Callable[[Path], int]:
+    """Return a runner for the pack whose tool is a bare program."""
+    return make_runner(make_pack, make_wine, extractor_stub, FAKE_WINE_LOOSE)
 
 
 def test_failed_volume_is_retried_with_the_tools_next_to_the_extractor(
@@ -115,6 +145,48 @@ def test_failed_volume_is_retried_with_the_tools_next_to_the_extractor(
     assert not (dest / unfit.TOOL_STAGING_DIR).exists()
     assert "removed installer tools tools\\" in output
     assert "1 ok, 0 bad, 0 missing" in output
+
+
+def test_failed_volume_is_retried_with_a_bare_tool_program_next_to_the_extractor(
+    sandbox: Path,
+    run_unfit_loose: Callable[[Path], int],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    dest = sandbox / "game"
+
+    code = run_unfit_loose(dest)
+    output = capsys.readouterr().out
+
+    assert code == 0, output
+    assert "retrying fg-01.bin with the installer tools rpf.exe" in output
+    assert (dest / "game.pak").read_bytes() == b"game data"
+    assert not (dest / "rpf.exe").exists(), "installer tools leave the game folder"
+    assert not (dest / unfit.TOOL_STAGING_DIR).exists()
+    assert "removed installer tools rpf.exe" in output
+
+
+def test_parse_arc_tool_files_keeps_bare_program_names_only() -> None:
+    text = (
+        "[External compressor:a]\r\nunpackcmd = rpf.exe -t100p <stdin> <stdout>\r\n"
+        "[External compressor:b]\r\nunpackcmd = precomp043 -o x\r\n"
+        "[External compressor:c]\r\nunpackcmd = tools\\\\xtool.exe decode\r\n"
+        "[External compressor:d]\r\nunpackcmd = C:\\\\a.exe x\r\n"
+        '[External compressor:e]\r\nunpackcmd = "q.exe" x\r\n'
+        "[External compressor:f]\r\npackcmd = packer.exe a\r\n"
+    )
+    assert unfit.parse_arc_tool_files(text) == {"rpf.exe", "precomp043", "q.exe"}
+
+
+def test_find_tool_files_skips_files_the_manifest_owns(tmp_path: Path) -> None:
+    for name in ("RPF.exe", "precomp043.exe", "game.exe", "other.exe"):
+        (tmp_path / name).write_bytes(b"x")
+    (tmp_path / "_Redist").mkdir()
+    digest = "0" * 32
+    (tmp_path / "_Redist/fitgirl.md5").write_text(f"{digest} *..\\game.exe\n")
+
+    found = unfit.find_tool_files(tmp_path, {"rpf.exe", "precomp043", "game.exe"})
+
+    assert found == [tmp_path / "RPF.exe", tmp_path / "precomp043.exe"]
 
 
 def test_parse_arc_tool_dirs_keeps_relative_folders_only() -> None:
