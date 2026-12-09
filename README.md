@@ -190,16 +190,21 @@ unpacks every volume into the game folder and runs `unarc.dll` from a temp
 folder it recreates on every run, so the main volume fails right away with
 `archive data corrupted (decompression fails)`.
 
-`unfit` copies `arc.ini` out of the extractor's work folder while the
-extractor runs. If a volume fails and a folder that `arc.ini` runs tools from
-(and that `_Redist/fitgirl.md5` does not list as game files) was unpacked, it:
+A pack can also name the program with no folder at all, for example
+`unpackcmd = rpf.exe -t100p -m4g <stdin> <stdout>`, with `rpf.exe` shipped in
+one of the volumes and unpacked into the root of the game folder.
 
-1. puts a copy of `fitgirl-extractor.exe` and those folders into
+`unfit` copies `arc.ini` out of the extractor's work folder while the
+extractor runs. If a volume fails and a folder that `arc.ini` runs tools from,
+or a program it runs by bare name (and that `_Redist/fitgirl.md5` does not
+list as game files), was unpacked, it:
+
+1. puts a copy of `fitgirl-extractor.exe` and those folders and programs into
    `DEST/.unfit-tools/` (Wine looks for a relative program name like
-   `tools\xtool.exe` in the running exe's folder first),
+   `tools\xtool.exe` or `rpf.exe` in the running exe's folder first),
 2. unpacks each failed volume again with that copy (`--only`),
 3. removes `.unfit-tools/` and, once everything unpacked, the tool folders
-   from the game folder, where the installer never puts them.
+   and programs from the game folder, where the installer never puts them.
 
 ### Post-install scripts
 
