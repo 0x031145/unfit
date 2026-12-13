@@ -237,3 +237,32 @@ def test_build_extract_command_passes_only() -> None:
         unfit.ExtractFlags(only=("fg-01.bin",)),
     )
     assert command[-2:] == ["--only", "fg-01.bin"]
+
+
+@pytest.mark.parametrize(
+    ("outcome", "expected"),
+    [
+        ("code = 7", "extractor exit code 7, reported failures: none"),
+        (
+            'print("WARNING: fg-01.bin failed (result -1)")',
+            "extractor exit code 0, reported failures: fg-01.bin",
+        ),
+    ],
+)
+def test_retry_failure_explained_even_when_manifest_matches(
+    sandbox: Path,
+    make_pack: Callable[[str, Sequence[str]], Path],
+    make_wine: Callable[[str], Path],
+    extractor_stub: Path,
+    capsys: pytest.CaptureFixture[str],
+    outcome: str,
+    expected: str,
+) -> None:
+    marker = '(dest / "game.pak").write_bytes(b"game data")'
+    script = FAKE_WINE.replace(marker, marker + "\n        " + outcome)
+    run = make_runner(make_pack, make_wine, extractor_stub, script)
+
+    assert run(sandbox / "game") == 1
+    output = capsys.readouterr()
+    assert "1 ok, 0 bad, 0 missing" in output.out
+    assert "retry for fg-01.bin: " + expected in output.err

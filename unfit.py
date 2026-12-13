@@ -3324,6 +3324,12 @@ def retry_with_tools(
             again: list[str] = []
             code = session.unpack(extractor, (volume,), again)
             if code != 0 or again:
+                LOGGER.error(
+                    "retry for %s: extractor exit code %s, reported failures: %s",
+                    volume,
+                    code,
+                    ", ".join(again) or "none",
+                )
                 still_failed.append(volume)
     finally:
         remove_tree(staging)
@@ -3466,7 +3472,7 @@ def unpack_volumes(session: ExtractSession) -> int:
     if code == 0:
         remove_tool_dirs(dest, tool_dirs, tool_files)
     else:
-        LOGGER.error("extractor exited with code %s", code)
+        LOGGER.error("extraction failed (status %s)", code)
     return code
 
 
