@@ -3311,7 +3311,7 @@ def retry_with_tools(
     names = ", ".join(
         [f"{folder.name}\\" for folder in tool_dirs] + [f.name for f in tool_files]
     )
-    still_failed: list[str] = []
+    retry_failed = False
     try:
         extractor = staging / session.tools.extractor.name
         shutil.copy2(session.tools.extractor, extractor)
@@ -3330,15 +3330,10 @@ def retry_with_tools(
                     code,
                     ", ".join(again) or "none",
                 )
-                still_failed.append(volume)
+                retry_failed = True
     finally:
         remove_tree(staging)
-    if still_failed:
-        LOGGER.error(
-            "still failing with the installer tools: %s", ", ".join(still_failed)
-        )
-        return 1
-    return 0
+    return 1 if retry_failed else 0
 
 
 def check_volumes(

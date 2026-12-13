@@ -20,6 +20,7 @@ pytestmark = pytest.mark.skipif(
 # work folder while the extractor runs and is deleted when it exits.
 FAKE_WINE = r"""#!/usr/bin/env python3
 import hashlib
+import os
 import shutil
 import sys
 import time
@@ -67,6 +68,10 @@ redist.mkdir(exist_ok=True)
 digest = hashlib.md5(b"game data").hexdigest()
 (redist / "fitgirl.md5").write_text(f"{digest} *..\\game.pak\n")
 shutil.rmtree(dest / ".fgtmp")
+if only:
+    for name in os.environ.get("FAKE_WINE_RETRY_FAILURES", "").split():
+        print(f"WARNING: {name} failed (result -1)")
+    code = int(os.environ.get("FAKE_WINE_RETRY_CODE", code))
 raise SystemExit(code)
 """
 
@@ -240,29 +245,40 @@ def test_build_extract_command_passes_only() -> None:
 
 
 @pytest.mark.parametrize(
-    ("outcome", "expected"),
+    ("exit_code", "failures", "reported"),
     [
-        ("code = 7", "extractor exit code 7, reported failures: none"),
-        (
-            'print("WARNING: fg-01.bin failed (result -1)")',
-            "extractor exit code 0, reported failures: fg-01.bin",
-        ),
+        (7, "", "none"),
+        (0, "fg-01.bin", "fg-01.bin"),
+        (7, "fg-01.bin", "fg-01.bin"),
+        (0, "fg-01.bin fg-02.bin", "fg-01.bin, fg-02.bin"),
+        (0, "", ""),
     ],
 )
-def test_retry_failure_explained_even_when_manifest_matches(
+def test_retry_diagnostics_when_manifest_matches(
     sandbox: Path,
-    make_pack: Callable[[str, Sequence[str]], Path],
-    make_wine: Callable[[str], Path],
-    extractor_stub: Path,
+    run_unfit: Callable[[Path], int],
+    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
-    outcome: str,
-    expected: str,
+    exit_code: int,
+    failures: str,
+    reported: str,
 ) -> None:
-    marker = '(dest / "game.pak").write_bytes(b"game data")'
-    script = FAKE_WINE.replace(marker, marker + "\n        " + outcome)
-    run = make_runner(make_pack, make_wine, extractor_stub, script)
+    monkeypatch.setenv("FAKE_WINE_RETRY_CODE", str(exit_code))
+    monkeypatch.setenv("FAKE_WINE_RETRY_FAILURES", failures)
 
-    assert run(sandbox / "game") == 1
+    status = run_unfit(sandbox / "game")
     output = capsys.readouterr()
     assert "1 ok, 0 bad, 0 missing" in output.out
-    assert "retry for fg-01.bin: " + expected in output.err
+    if not reported:
+        assert status == 0
+        assert "retry for " not in output.err
+        assert "extraction failed" not in output.err
+        return
+
+    assert status == 1
+    assert (
+        f"retry for fg-01.bin: extractor exit code {exit_code}, "
+        f"reported failures: {reported}"
+    ) in output.err
+    assert "extraction failed (status 1)" in output.err
+    assert "still failing with the installer tools" not in output.err
