@@ -3311,7 +3311,7 @@ def retry_with_tools(
     names = ", ".join(
         [f"{folder.name}\\" for folder in tool_dirs] + [f.name for f in tool_files]
     )
-    still_failed: list[str] = []
+    retry_failed = False
     try:
         extractor = staging / session.tools.extractor.name
         shutil.copy2(session.tools.extractor, extractor)
@@ -3324,15 +3324,16 @@ def retry_with_tools(
             again: list[str] = []
             code = session.unpack(extractor, (volume,), again)
             if code != 0 or again:
-                still_failed.append(volume)
+                LOGGER.error(
+                    "retry for %s: extractor exit code %s, reported failures: %s",
+                    volume,
+                    code,
+                    ", ".join(again) or "none",
+                )
+                retry_failed = True
     finally:
         remove_tree(staging)
-    if still_failed:
-        LOGGER.error(
-            "still failing with the installer tools: %s", ", ".join(still_failed)
-        )
-        return 1
-    return 0
+    return 1 if retry_failed else 0
 
 
 def check_volumes(
@@ -3466,7 +3467,7 @@ def unpack_volumes(session: ExtractSession) -> int:
     if code == 0:
         remove_tool_dirs(dest, tool_dirs, tool_files)
     else:
-        LOGGER.error("extractor exited with code %s", code)
+        LOGGER.error("extraction failed (status %s)", code)
     return code
 
 
