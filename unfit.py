@@ -6868,6 +6868,39 @@ def interrupt_on_termination() -> None:
         signal.signal(signal.SIGINT, signal.default_int_handler)
 
 
+def reap_as_init() -> None:
+    """Keep PID 1 of the sandbox for reaping, and run unfit in a child.
+
+    bwrap starts the run as PID 1 of its own PID namespace, so signals from
+    the unfit outside reach it. Every orphaned process in the sandbox then
+    becomes its child; Wine's server and services become orphans whenever a
+    tool is done, and stay zombies until PID 1 waits for them. So this
+    forks: the child returns and runs unfit, while PID 1 passes signals on
+    to it, waits for every process that ends, and exits with the child's
+    status.
+    """
+    child = os.fork()
+    if child == 0:
+        return
+
+    def forward(number: int, frame: object) -> None:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(child, number)
+
+    for number in SANDBOX_SIGNALS:
+        signal.signal(number, forward)
+    while True:
+        try:
+            ended, status = os.wait()
+        except ChildProcessError:
+            os._exit(1)
+        if ended == child:
+            code = os.waitstatus_to_exitcode(status)
+            os._exit(128 - code if code < 0 else code)
+
+
 if __name__ == "__main__":
+    if os.environ.get(SANDBOX_MARKER) and os.getpid() == 1:
+        reap_as_init()
     interrupt_on_termination()
     raise SystemExit(main())

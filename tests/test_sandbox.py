@@ -41,6 +41,7 @@ import json
 import os
 import socket
 import sys
+import time
 from pathlib import Path
 
 args = sys.argv[1:]
@@ -69,12 +70,36 @@ try:
     network = True
 except OSError:
     network = False
+
+
+def zombies():
+    """Count the processes of the sandbox that ended and nobody waited for."""
+    count = 0
+    for entry in Path("/proc").iterdir():
+        try:
+            fields = (entry / "stat").read_text().rsplit(")", 1)[1].split()
+        except (OSError, IndexError):
+            continue
+        count += fields[0] == "Z"
+    return count
+
+
+# Leave an orphan that ends at once, as Wine's services do, for PID 1 to reap.
+if os.fork() == 0:
+    if os.fork() != 0:
+        os._exit(0)
+    os._exit(0)
+os.wait()
+deadline = time.monotonic() + 5
+while zombies() and time.monotonic() < deadline:
+    time.sleep(0.05)
 report = {
     "secret_visible": Path(os.environ["UNFIT_TEST_SECRET"]).exists(),
     "token_visible": "TEST_TOKEN" in os.environ,
     "pack_writable": pack_writable,
     "network": network,
     "first_process": Path("/proc/1/cmdline").read_bytes().split(b"\0")[0].decode(),
+    "zombies": zombies(),
 }
 (dest / "report.json").write_text(json.dumps(report))
 '''
@@ -124,6 +149,7 @@ def test_the_pack_runs_without_home_network_or_write_access_to_the_pack(
         "pack_writable": False,
         "network": False,
         "first_process": str(Path(sys.executable).resolve()),
+        "zombies": 0,
     }
     assert not (pack / "planted.txt").exists()
     assert list((sandbox / "state/logs").glob("*.log"))
