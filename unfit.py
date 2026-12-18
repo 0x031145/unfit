@@ -113,6 +113,8 @@ SKIP_DIRS = frozenset(
 
 OPTIONAL_VOLUME_PREFIXES = ("fg-selective-", "fg-optional-")
 FITGIRL_VOLUME_GLOB = "fg-*.bin"
+FITGIRL_VOLUME_PREFIX = "fg-"
+VOLUMES_MANIFEST = "fitgirl-bins.md5"
 DODI_VOLUME_SUFFIX = ".doi"
 EXTRACTOR_VOLUME_SUFFIX = ".bin"
 MANIFEST_TAG = re.compile(r"\s*\[[^\]]*\]\s*$")
@@ -379,31 +381,20 @@ def find_pack_files(pack_dir: Path) -> PackFiles:
         UnfitError: If the folder is not a recognised repack.
     """
     setup = find_setup(pack_dir)
+    files = sorted(path for path in pack_dir.iterdir() if path.is_file())
     bins = tuple(
-        sorted(path for path in pack_dir.glob(FITGIRL_VOLUME_GLOB) if path.is_file())
+        path
+        for path in files
+        if path.name.lower().startswith(FITGIRL_VOLUME_PREFIX)
+        and path.suffix.lower() == EXTRACTOR_VOLUME_SUFFIX
     )
     if bins:
-        manifests = sorted((pack_dir / "MD5").glob("*.md5"))
-        if not manifests:
-            raise UnfitError(f"no MD5/*.md5 manifest in {pack_dir}")
-        return PackFiles(pack_dir, setup, bins, manifests[0])
-    dodi = tuple(
-        sorted(
-            path
-            for path in pack_dir.iterdir()
-            if path.suffix.lower() == DODI_VOLUME_SUFFIX and path.is_file()
-        )
-    )
+        return PackFiles(pack_dir, setup, bins, find_volumes_manifest(pack_dir))
+    dodi = tuple(path for path in files if path.suffix.lower() == DODI_VOLUME_SUFFIX)
     if dodi:
         return PackFiles(pack_dir, setup, dodi, None)
     generic_bins = tuple(
-        sorted(
-            path
-            for path in pack_dir.iterdir()
-            if path.is_file()
-            and path.suffix.lower() == EXTRACTOR_VOLUME_SUFFIX
-            and path.name.lower() != "setup.exe"
-        )
+        path for path in files if path.suffix.lower() == EXTRACTOR_VOLUME_SUFFIX
     )
     if generic_bins:
         return PackFiles(pack_dir, setup, generic_bins, None)
@@ -411,6 +402,37 @@ def find_pack_files(pack_dir: Path) -> PackFiles:
         f"no {FITGIRL_VOLUME_GLOB}, *{DODI_VOLUME_SUFFIX}, "
         f"or *{EXTRACTOR_VOLUME_SUFFIX} volumes in {pack_dir}"
     )
+
+
+def find_volumes_manifest(pack_dir: Path) -> Path:
+    """Find FitGirl's checksum list of the volumes, ``MD5/fitgirl-bins.md5``.
+
+    The folder and file names match without regard to case; when the list
+    has another name, the first ``*.md5`` file is used.
+
+    Args:
+        pack_dir: The repack folder.
+
+    Returns:
+        The checksum list.
+
+    Raises:
+        UnfitError: When the pack has none.
+    """
+    folder = find_ignoring_case(pack_dir, "MD5")
+    manifests = (
+        sorted(
+            path
+            for path in folder.iterdir()
+            if path.is_file() and path.suffix.lower() == ".md5"
+        )
+        if folder is not None and folder.is_dir()
+        else []
+    )
+    if not manifests:
+        raise UnfitError(f"no MD5/*.md5 manifest in {pack_dir}")
+    preferred = [path for path in manifests if path.name.lower() == VOLUMES_MANIFEST]
+    return (preferred or manifests)[0]
 
 
 def extractor_dir(pack: PackFiles) -> Path:
@@ -1625,11 +1647,12 @@ def xdelta_operands(args: Sequence[str]) -> tuple[str, str, str]:
     decode = False
     iterator = iter(args)
     for argument in iterator:
-        if argument == "-s":
+        switch = argument.lower()
+        if switch == "-s":
             source = next(iterator, None)
-        elif argument == "-d":
+        elif switch == "-d":
             decode = True
-        elif argument != "-f":
+        elif switch != "-f":
             if argument.startswith("-"):
                 raise UnfitError(f"unsupported x.exe option {argument}")
             positional.append(argument)
@@ -1638,60 +1661,41 @@ def xdelta_operands(args: Sequence[str]) -> tuple[str, str, str]:
     return source, positional[0], positional[1]
 
 
-def hpatch_operands(args: Sequence[str]) -> tuple[str, str, str]:
-    """Return ``(old, diff, new)`` for an ``x5.exe`` (HDiffPatch ``hpatchz``) call.
+def hpatch_operands(
+    args: Sequence[str], *, folder: bool = False
+) -> tuple[str, str, str]:
+    """Return ``(old, diff, new)`` for an HDiffPatch ``hpatchz`` call.
+
+    ``x5.exe`` patches files. ``x5n.exe`` (``folder``) is ``hpatchz`` built
+    with folder support; FitGirl patches a folder in place (``-f . DIFF .``)
+    or into a new folder (``. DIFF new``).
 
     Args:
-        args: Arguments after ``x5.exe``.
+        args: Arguments after the program.
+        folder: Parse an ``x5n.exe`` folder patch, which also takes ``-f``.
 
     Returns:
-        The old file, the diff and the file to create.
+        The old file or folder, the diff and the one to write.
 
     Raises:
-        UnfitError: For options other than ``-m``/``-s[-SIZE]`` or a wrong count.
+        UnfitError: For options other than ``-m``/``-s[-SIZE]`` (and ``-f``
+            for folders), a wrong count, or an in-place patch without ``-f``.
     """
-    positional: list[str] = []
-    for argument in args:
-        if argument.startswith("-"):
-            if not HPATCH_OPTION.match(argument):
-                raise UnfitError(f"unsupported x5.exe option {argument}")
-        else:
-            positional.append(argument)
-    if len(positional) != 3:
-        raise UnfitError("x5.exe takes exactly 'OLD DIFF NEW' after its options")
-    return positional[0], positional[1], positional[2]
-
-
-def hpatch_folder_operands(args: Sequence[str]) -> tuple[str, str, str]:
-    """Return ``(old, diff, new)`` for an ``x5n.exe`` folder patch.
-
-    ``x5n.exe`` is ``hpatchz`` built with folder support. FitGirl patches a
-    folder in place (``-f . DIFF .``) or into a new folder (``. DIFF new``).
-
-    Args:
-        args: Arguments after ``x5n.exe``.
-
-    Returns:
-        The old folder, the diff and the folder to write.
-
-    Raises:
-        UnfitError: For other options, a wrong count, or an in-place patch
-            without ``-f``.
-    """
+    tool = "x5n.exe" if folder else "x5.exe"
     positional: list[str] = []
     force = False
     for argument in args:
-        if argument.lower() == "-f":
+        if folder and argument.lower() == "-f":
             force = True
         elif argument.startswith("-"):
             if not HPATCH_OPTION.match(argument):
-                raise UnfitError(f"unsupported x5n.exe option {argument}")
+                raise UnfitError(f"unsupported {tool} option {argument}")
         else:
             positional.append(argument)
     if len(positional) != 3:
-        raise UnfitError("x5n.exe takes exactly 'OLD DIFF NEW' after its options")
+        raise UnfitError(f"{tool} takes exactly 'OLD DIFF NEW' after its options")
     old, diff, new = positional
-    if PureWindowsPath(old) == PureWindowsPath(new) and not force:
+    if folder and PureWindowsPath(old) == PureWindowsPath(new) and not force:
         raise UnfitError("x5n.exe patches a folder in place only with -f")
     return old, diff, new
 
@@ -1776,7 +1780,7 @@ def step_files(step: Step) -> StepFiles:
         old, diff, new = hpatch_operands(step.args)
         return StepFiles((old, diff), (new,))
     if step.tool == "x5n.exe":
-        old, diff, new = hpatch_folder_operands(step.args)
+        old, diff, new = hpatch_operands(step.args, folder=True)
         in_place = PureWindowsPath(old) == PureWindowsPath(new)
         return StepFiles((diff,), (), (old,), () if in_place else (new,))
     if step.tool == "x2n.exe":
@@ -2381,23 +2385,6 @@ def chain_folders(index: FileIndex, chain: Chain) -> set[str]:
     return set.intersection(*sets) if sets else set()
 
 
-def locate_chain(index: FileIndex, chain: Chain) -> str | None:
-    """Find the one working folder a chain was written for.
-
-    Args:
-        index: Files under the destination.
-        chain: The chain to place.
-
-    Returns:
-        The folder relative to the destination, or None when the inputs are
-        gone.
-
-    Raises:
-        UnfitError: When several folders fit.
-    """
-    return single_folder(chain, chain_folders(index, chain))
-
-
 def single_folder(chain: Chain, folders: set[str]) -> str | None:
     """Pick the one candidate folder of a chain.
 
@@ -2867,37 +2854,57 @@ class ChainRunner:
         Raises:
             UnfitError: When the command fails or is not supported.
         """
-        if step.tool == "del":
-            self.delete(step.args)
-        elif step.tool == "rd":
-            self.remove_folders(step.args)
-        elif step.tool == "copy":
-            self.concatenate(step.args)
-        elif step.tool == "move":
-            self.move(*step.args)
-        elif step.tool == "raw.exe":
-            positional, options = raw_options(step.args)
-            raw_copy(self.path(positional[0]), self.path(positional[1]), options)
-        elif step.tool == "fgpack.exe" and not is_reimport(step):
-            source, target = (self.path(arg) for arg in step.args)
-            run_tool(
-                [
-                    str(self._context.wine),
-                    self.windows(self.program(step)),
-                    self.windows(source),
-                    self.windows(target),
-                ],
-                self._cwd,
-                wine=True,
-            )
-            if not target.is_file():
-                raise UnfitError(f"fgpack.exe did not write {target.name}")
-        elif step.tool == "x.exe":
-            self.xdelta(step)
+        handlers: dict[str, Callable[[Step], None]] = {
+            "del": lambda command: self.delete(command.args),
+            "rd": lambda command: self.remove_folders(command.args),
+            "copy": lambda command: self.concatenate(command.args),
+            "move": lambda command: self.move(*command.args),
+            "raw.exe": self.raw,
+            "x.exe": self.xdelta,
+        }
+        if step.tool == "fgpack.exe" and not is_reimport(step):
+            self.unpack_file(step)
+        elif step.tool in handlers:
+            handlers[step.tool](step)
         elif step.tool in INSTALLER_TOOLS:
             self.installer_tool(step)
         else:
             raise UnfitError(f"unsupported post-install tool {step.tool}")
+
+    def raw(self, step: Step) -> None:
+        """Do what ``raw.exe IN OUT [-ioff=N] [-ilen=N] [-ooff=N]`` does.
+
+        Args:
+            step: The ``raw.exe`` step.
+
+        Raises:
+            UnfitError: When the source is shorter than the range.
+        """
+        positional, options = raw_options(step.args)
+        raw_copy(self.path(positional[0]), self.path(positional[1]), options)
+
+    def unpack_file(self, step: Step) -> None:
+        """Run ``fgpack.exe IN OUT`` under Wine, which unpacks one file.
+
+        Args:
+            step: The ``fgpack.exe`` step without switches.
+
+        Raises:
+            UnfitError: When the tool fails or writes nothing.
+        """
+        source, target = (self.path(arg) for arg in step.args)
+        run_tool(
+            [
+                str(self._context.wine),
+                self.windows(self.program(step)),
+                self.windows(source),
+                self.windows(target),
+            ],
+            self._cwd,
+            wine=True,
+        )
+        if not target.is_file():
+            raise UnfitError(f"fgpack.exe did not write {target.name}")
 
     def program(self, step: Step) -> Path:
         r"""Find the Windows program a step runs.
@@ -3406,24 +3413,35 @@ class BuildScripts:
                 f"patches. Install xdelta3, then run: {rerun}"
             )
 
-    def context(self, dest: Path, wine: Path, windows_root: str) -> PostInstallContext:
-        """Build the context chains of these scripts run in.
 
-        Args:
-            dest: Unpacked folder.
-            wine: Wine binary.
-            windows_root: How Windows programs see ``dest``.
+def post_install_context(
+    dest: Path,
+    wine: Path,
+    windows_root: str,
+    scripts: BuildScripts | None,
+    installer_tools: Path | None = None,
+) -> PostInstallContext:
+    """Build the context that chains run in.
 
-        Returns:
-            The context.
-        """
-        return PostInstallContext(
-            root=dest,
-            scripts_root=self.scripts_root,
-            wine=wine,
-            xdelta=Path(self.xdelta or "xdelta3"),
-            windows_root=windows_root,
-        )
+    Args:
+        dest: Unpacked folder.
+        wine: Wine binary.
+        windows_root: How Windows programs see ``dest``.
+        scripts: The pack's ``build*.bat`` scripts, if it has any; without
+            them the ``fitgirl2-path`` placeholder stands for ``dest``.
+        installer_tools: Folder of helpers unpacked from ``setup.exe``.
+
+    Returns:
+        The context.
+    """
+    return PostInstallContext(
+        root=dest,
+        scripts_root=scripts.scripts_root if scripts is not None else dest,
+        wine=wine,
+        xdelta=Path(scripts.xdelta or "xdelta3") if scripts else Path("xdelta3"),
+        windows_root=windows_root,
+        installer_tools=installer_tools,
+    )
 
 
 def load_build_scripts(dest: Path) -> BuildScripts | None:
@@ -3483,7 +3501,7 @@ def replay_build_scripts(
     folder = scripts.scripts_root.relative_to(dest)
     print(f"post-install: replaying {', '.join(pending)} from {folder}")
     try:
-        context = scripts.context(dest, wine, windows_path(wine, dest))
+        context = post_install_context(dest, wine, windows_path(wine, dest), scripts)
     except (UnfitError, OSError) as error:
         LOGGER.error("post-install: not replayed, %s", error)
         return 1
@@ -3845,15 +3863,12 @@ def parse_installer_command(
     window = literals[index - 2 : index + 3]
     if index < 2 or len(window) != 5 or window[4].lower() != "{cmd}":
         raise UnfitError(f"{origin}: {tool} is not run in the expected way")
-    folder = INSTALLER_WORKDIR.match(window[0])
-    if folder is None:
+    workdir = installer_workdir(window[0], origin)
+    if workdir is None:
         raise UnfitError(f"{origin}: {tool} runs outside the game folder: {window[0]}")
-    workdir = folder.group(1) or ""
     text = f"{tool} {window[3]}"
     try:
         check_script_path(exe)
-        if workdir:
-            check_script_path(workdir)
         if "{" in window[3]:
             raise UnfitError("Inno Setup constants in arguments are not supported")
         parts = split_and_chain(text)
@@ -3890,9 +3905,8 @@ def parse_shell_command(
     Raises:
         UnfitError: When a supported command has unsafe paths or switches.
     """
-    folder = INSTALLER_WORKDIR.match(literals[index - 1])
     text = literals[index + 1].strip()
-    if folder is None:
+    if INSTALLER_WORKDIR.match(literals[index - 1]) is None:
         return None
     parts = split_and_chain(text)
     if (
@@ -3902,12 +3916,7 @@ def parse_shell_command(
         or any(shell_command_name(part) not in SHELL_COMMANDS for part in parts)
     ):
         return None
-    workdir = folder.group(1) or ""
-    if workdir:
-        try:
-            check_script_path(workdir)
-        except UnfitError as error:
-            raise UnfitError(f"{origin}: {error}: {text}") from error
+    workdir = installer_workdir(literals[index - 1], origin) or ""
     steps = tuple(parse_shell_step(part, origin) for part in parts)
     return InstallerCommand(origin, workdir, Chain(origin, steps))
 
@@ -3935,17 +3944,11 @@ def parse_archive_unpack(
     window = [literal.lower() for literal in literals[index : index + 2]]
     if tuple(window) != UNARC_LITERALS or index + 3 >= len(literals):
         return None
-    folder = INSTALLER_WORKDIR.match(literals[index + 2])
     archive = INSTALLER_GAME_FILE.match(literals[index + 3])
-    if folder is None or archive is None:
+    if archive is None or INSTALLER_WORKDIR.match(literals[index + 2]) is None:
         return None
-    target = folder.group(1) or ""
-    try:
-        check_script_path(archive.group(1))
-        if target:
-            check_script_path(target)
-    except UnfitError as error:
-        raise UnfitError(f"{origin}: unpacks {literals[index + 3]}: {error}") from error
+    target = installer_workdir(literals[index + 2], origin) or ""
+    check_installer_folder(archive.group(1), origin)
     return ArchiveUnpack(origin, archive.group(1), target)
 
 
@@ -3966,16 +3969,11 @@ def parse_build_script_run(
         UnfitError: When the folder leaves the game folder.
     """
     match = INSTALLER_BUILD_SCRIPT.match(literals[index])
-    folder = INSTALLER_WORKDIR.match(literals[index - 1]) if index > 0 else None
-    if match is None or folder is None:
+    if match is None or index == 0:
         return None
-    workdir = folder.group(1) or ""
-    if workdir:
-        try:
-            check_script_path(workdir)
-        except UnfitError as error:
-            message = f"{origin}: runs {match.group(1)} in {workdir}: {error}"
-            raise UnfitError(message) from error
+    workdir = installer_workdir(literals[index - 1], origin)
+    if workdir is None:
+        return None
     return BuildScriptRun(origin, workdir, match.group(1))
 
 
@@ -4003,12 +4001,9 @@ def parse_volume_unpack(
     if tuple(window) != UNARC_LITERALS:
         return None
     first, second, third = [*literals[index + 2 : index + 5], "", "", ""][:3]
-    folder = INSTALLER_WORKDIR.match(first)
     volume = INSTALLER_VOLUME.match(second)
-    if folder is not None and volume is not None:
-        target = folder.group(1) or ""
-        if target:
-            check_installer_folder(target, origin)
+    if volume is not None and INSTALLER_WORKDIR.match(first) is not None:
+        target = installer_workdir(first, origin) or ""
         return VolumeUnpack(origin, volume.group(1), target)
     if first.lower() == INSTALLER_TMP and volume is not None:
         return TempVolumeUnpack(origin, volume.group(1), "")
@@ -4019,20 +4014,44 @@ def parse_volume_unpack(
     return TempVolumeUnpack(origin, volume.group(1), first)
 
 
+def installer_workdir(literal: str, origin: str) -> str | None:
+    r"""Read an ``{app}\FOLDER\`` literal: a folder inside the game folder.
+
+    Args:
+        literal: One literal of the script.
+        origin: Label for messages.
+
+    Returns:
+        The folder relative to the game folder (empty for the game folder),
+        or None when the literal is not an ``{app}`` folder.
+
+    Raises:
+        UnfitError: When the folder leaves the game folder.
+    """
+    match = INSTALLER_WORKDIR.match(literal)
+    if match is None:
+        return None
+    folder = match.group(1) or ""
+    check_installer_folder(folder, origin)
+    return folder
+
+
 def check_installer_folder(folder: str, origin: str) -> None:
     """Reject a folder of the install script that leaves the game folder.
 
     Args:
-        folder: The folder as written in the script.
+        folder: The folder as written in the script; empty for the game folder.
         origin: Label for messages.
 
     Raises:
         UnfitError: For absolute paths and ``..``.
     """
+    if not folder:
+        return
     try:
         check_script_path(folder)
     except UnfitError as error:
-        raise UnfitError(f"{origin}: {error}") from error
+        raise UnfitError(f"{origin}: {error}: {folder}") from error
 
 
 def parse_batch_call(
@@ -4056,13 +4075,12 @@ def parse_batch_call(
         or not 0 < index < len(literals) - 2
     ):
         return None
-    folder = INSTALLER_WORKDIR.match(literals[index - 1])
     script = INSTALLER_BATCH.match(literals[index + 1])
-    if folder is None or script is None or literals[index + 2].lower() != "{cmd}":
+    if script is None or literals[index + 2].lower() != "{cmd}":
         return None
-    workdir = folder.group(1) or ""
-    if workdir:
-        check_installer_folder(workdir, origin)
+    workdir = installer_workdir(literals[index - 1], origin)
+    if workdir is None:
+        return None
     return BatchCall(origin, workdir, script.group(1))
 
 
@@ -4753,24 +4771,21 @@ class InstallerReplayer:
         context: PostInstallContext,
         replay: InstallerReplay,
         files: InstallerFiles,
+        actions: Sequence[InstallerAction],
     ) -> None:
-        """Bind the destination, Wine, the installer and its file list."""
+        """Bind the destination, Wine, the installer and its file list.
+
+        Which volumes to unpack again is decided here, once, before any of
+        ``actions`` runs.
+        """
         self._context = context
         self._replay = replay
         self._files = files
         self._archive_tools: ArchiveTools | None = None
-        self._redo: frozenset[str] = frozenset()
+        self._redo = shared_input_volumes(context.root, actions)
         self._temp_bases: list[str] = []
         self._skip_segment = False
         self.tally = PostInstallTally()
-
-    def plan(self, actions: Sequence[InstallerAction]) -> None:
-        """Decide once, before anything runs, which volumes to unpack again.
-
-        Args:
-            actions: All actions of the install script.
-        """
-        self._redo = shared_input_volumes(self._context.root, actions)
 
     def run(self, action: InstallerAction) -> None:
         """Run one action, or count it as skipped when its inputs are gone.
@@ -4968,25 +4983,18 @@ def replay_installer_commands(
     print(f"post-install: replaying {count} command(s) from {setup.name}")
     staging = dest / TOOL_STAGING_DIR
     trash_root = dest / TRASH_DIR
-    replayer: InstallerReplayer | None = None
     try:
         files = installer_files(innoextract, setup)
         names = helper_programs(actions, files.tmp)
-        scripts = replay.scripts
-        context = PostInstallContext(
-            root=dest,
-            scripts_root=scripts.scripts_root if scripts is not None else dest,
-            wine=wine,
-            xdelta=Path(scripts.xdelta or "xdelta3") if scripts else Path("xdelta3"),
-            windows_root=windows_path(wine, dest),
-            installer_tools=(
-                unpack_installer_tools(innoextract, setup, staging, names)
-                if names
-                else None
-            ),
+        tools = (
+            unpack_installer_tools(innoextract, setup, staging, names)
+            if names
+            else None
         )
-        replayer = InstallerReplayer(context, replay, files)
-        replayer.plan(actions)
+        context = post_install_context(
+            dest, wine, windows_path(wine, dest), replay.scripts, tools
+        )
+        replayer = InstallerReplayer(context, replay, files, actions)
         for action in actions:
             replayer.run(action)
     except (UnfitError, OSError) as error:
@@ -5824,7 +5832,7 @@ def check_volumes(
             f"missing volumes: {', '.join(missing_required)} "
             "(or rerun with --allow-partial to skip them)"
         )
-    exclude = sorted(set(bad) | set(missing_required))
+    exclude = unusable_volumes(report)
     if missing_optional:
         print(f"optional volume(s) not present: {', '.join(sorted(missing_optional))}")
     if exclude:

@@ -417,22 +417,29 @@ def test_raw_copy_honours_offsets_and_keeps_the_rest(tmp_path: Path) -> None:
     assert target.read_bytes() == b"abcde234ij"
 
 
-def test_locate_chain_rejects_ambiguous_folders(tmp_path: Path) -> None:
+def test_a_chain_with_inputs_in_several_folders_is_rejected(tmp_path: Path) -> None:
     write(tmp_path / "one/clip.vid", b"x")
     write(tmp_path / "two/clip.vid", b"x")
     chain = unfit.Chain("test:1", (unfit.Step("raw.exe", ("clip.vid", "out.bin")),))
 
     with pytest.raises(unfit.UnfitError, match="several folders"):
-        unfit.locate_chain(unfit.FileIndex(tmp_path), chain)
+        unfit.single_folder(
+            chain, unfit.chain_folders(unfit.FileIndex(tmp_path), chain)
+        )
 
 
-def test_locate_chain_matches_case_insensitively(tmp_path: Path) -> None:
+def test_a_chain_is_placed_ignoring_case(tmp_path: Path) -> None:
     write(tmp_path / "Game/Media/Clip.VID", b"x")
     chain = unfit.Chain(
         "test:1", (unfit.Step("raw.exe", ("media\\clip.vid", "archive.pak")),)
     )
 
-    assert unfit.locate_chain(unfit.FileIndex(tmp_path), chain) == "Game"
+    assert (
+        unfit.single_folder(
+            chain, unfit.chain_folders(unfit.FileIndex(tmp_path), chain)
+        )
+        == "Game"
+    )
 
 
 def test_raw_copy_rejects_a_short_source(tmp_path: Path) -> None:
