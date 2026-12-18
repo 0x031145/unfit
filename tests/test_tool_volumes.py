@@ -152,6 +152,36 @@ def test_failed_volume_is_retried_with_the_tools_next_to_the_extractor(
     assert "1 ok, 0 bad, 0 missing" in output
 
 
+def test_overwrite_keeps_a_tool_folder_that_was_there_before(
+    sandbox: Path,
+    make_pack: Callable[[str, Sequence[str]], Path],
+    make_wine: Callable[[str], Path],
+    extractor_stub: Path,
+) -> None:
+    pack = make_pack("Tool Game [FitGirl Repack]", ["fg-01.bin", "fg-02.bin"])
+    dest = sandbox / "game"
+    (dest / "tools").mkdir(parents=True)
+    (dest / "tools/notes.txt").write_text("mine")
+
+    code = unfit.main(
+        [
+            str(pack),
+            "-d",
+            str(dest),
+            "--wine",
+            str(make_wine(FAKE_WINE)),
+            "--extractor",
+            str(extractor_stub),
+            "--no-progress",
+            "--overwrite",
+        ]
+    )
+
+    assert code == 0
+    assert (dest / "game.pak").read_bytes() == b"game data"
+    assert (dest / "tools/notes.txt").read_text() == "mine"
+
+
 def test_failed_volume_is_retried_with_a_bare_tool_program_next_to_the_extractor(
     sandbox: Path,
     run_unfit_loose: Callable[[Path], int],

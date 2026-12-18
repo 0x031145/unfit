@@ -19,6 +19,7 @@ import dataclasses
 import fnmatch
 import functools
 import hashlib
+import json
 import logging
 import lzma
 import os
@@ -1002,18 +1003,23 @@ def wine_environment() -> dict[str, str]:
 def stop_process_group(process: subprocess.Popen[str]) -> None:
     """Stop a child started with ``start_new_session`` and everything it spawned.
 
-    Sends SIGTERM to the group, waits up to 30 seconds, then sends SIGKILL.
-    A group that already exited is not an error.
+    Sends SIGTERM to the group, waits up to 30 seconds, then sends SIGKILL to
+    whatever is left, even when a second Ctrl-C cuts the wait short. A group
+    that already exited is not an error.
 
     Args:
         process: The child process.
     """
-    with contextlib.suppress(ProcessLookupError):
-        os.killpg(process.pid, signal.SIGTERM)
-    with contextlib.suppress(subprocess.TimeoutExpired, ProcessLookupError):
-        process.wait(timeout=30)
-    with contextlib.suppress(ProcessLookupError):
-        os.killpg(process.pid, signal.SIGKILL)
+    try:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(process.pid, signal.SIGTERM)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            process.wait(timeout=30)
+    finally:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(process.pid, signal.SIGKILL)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            process.wait(timeout=5)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1076,8 +1082,9 @@ def run_streaming(
 ) -> int:
     """Run the extractor, log its output, echo and show progress as asked.
 
-    The child gets its own process group so Ctrl-C reaches Wine and every
-    helper process it spawned.
+    The child gets its own process group. Any exception while it runs (Ctrl-C,
+    a full disk while logging, a closed stdout pipe) stops that whole group
+    before it propagates, so no Wine process keeps writing after unfit exits.
 
     Args:
         command: Command line to run under the unfit Wine prefix.
@@ -1088,9 +1095,6 @@ def run_streaming(
 
     Returns:
         The command's exit code.
-
-    Raises:
-        UnfitError: When the output cannot be read.
     """
     bar = progress.bar if progress is not None and progress.bar.enabled else None
     stop = threading.Event()
@@ -1100,9 +1104,9 @@ def run_streaming(
         else None
     )
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    with log_path.open("a", encoding="utf-8", errors="replace") as log:
-        log.write(f"$ WINEPREFIX={PREFIX_DIR} {shlex.join(list(command))}\n")
-        process = subprocess.Popen(
+    with (
+        log_path.open("a", encoding="utf-8", errors="replace") as log,
+        subprocess.Popen(
             list(command),
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -1112,16 +1116,16 @@ def run_streaming(
             bufsize=1,
             env=wine_environment(),
             start_new_session=True,
-        )
-        if process.stdout is None:
-            process.kill()
-            raise UnfitError(f"cannot read the output of {command[0]}")
+        ) as process,
+    ):
+        assert process.stdout is not None
         if watcher is not None:
             watcher.start()
         try:
+            log.write(f"$ WINEPREFIX={PREFIX_DIR} {shlex.join(list(command))}\n")
             relay_output(process.stdout, log, bar=bar, echo=echo, on_line=on_line)
             returncode = process.wait()
-        except KeyboardInterrupt:
+        except BaseException:
             stop_process_group(process)
             raise
         finally:
@@ -1289,7 +1293,16 @@ HPATCH_OPTION = re.compile(r"^-(?:m|s(?:-\d+[kmg]?)?)$", re.IGNORECASE)
 SYNC_TOOLS = frozenset({"countdown.exe"})
 WAIT_MARKER = re.compile(r'^if\s+not\s+exist\s+"?([^"\s]+)"?\s+goto\s', re.IGNORECASE)
 ECHO_REDIRECT = re.compile(r'>>?\s*"?([^"\s>]+)"?\s*$')
+CMD_OPERATORS = frozenset("&|<>^")
+IF_EXIST_GOTO = re.compile(
+    r'^if\s+(?:not\s+)?exist\s+(?:"[^"]*"|[^"\s]+)\s+goto\s+:?[^\s&|<>^]+$',
+    re.IGNORECASE,
+)
 TRASH_DIR = ".unfit-trash"
+UNDO_JOURNAL = ".unfit-journal"
+UNDO_COMMITTED = "committed"
+PARTIAL_SUFFIX = ".unfit-partial"
+WORK_SUFFIX = ".unfit-work"
 SKIP_DIRS = frozenset({".fgtmp", TRASH_DIR})
 SCRIPT_SEARCH_DEPTH = 3
 
@@ -1349,7 +1362,12 @@ def split_cmd_words(text: str) -> list[str]:
 
     Returns:
         The words with quotes removed; ``""`` gives an empty word.
+
+    Raises:
+        UnfitError: For cmd syntax the split does not model, see
+            :func:`reject_cmd_operators`.
     """
+    reject_cmd_operators(text)
     words: list[str] = []
     current: list[str] = []
     quoted = False
@@ -1367,6 +1385,44 @@ def split_cmd_words(text: str) -> list[str]:
     if started or current:
         words.append("".join(current))
     return words
+
+
+def unquoted_operator(text: str) -> str | None:
+    """Return the first ``& | < > ^`` outside double quotes, if any.
+
+    Args:
+        text: One command, or a chain after splitting on ``&&``.
+
+    Returns:
+        The operator character, or None when there is none.
+    """
+    quoted = False
+    for char in text:
+        if char == '"':
+            quoted = not quoted
+        elif not quoted and char in CMD_OPERATORS:
+            return char
+    return None
+
+
+def reject_cmd_operators(text: str) -> None:
+    """Refuse cmd syntax that would change what a command does.
+
+    ``&``, ``||``, pipes, redirects and ``^`` escapes outside quotes, and
+    ``%`` variables anywhere, would otherwise end up as file names: ``del a &
+    ren x y`` would delete ``x`` and ``y``.
+
+    Args:
+        text: One command without ``&&``.
+
+    Raises:
+        UnfitError: When the command uses any of them.
+    """
+    if "%" in text:
+        raise UnfitError("cmd variables (%) are not supported")
+    operator = unquoted_operator(text)
+    if operator is not None:
+        raise UnfitError(f"the cmd operator {operator} is not supported")
 
 
 def split_and_chain(text: str) -> list[str]:
@@ -1652,7 +1708,10 @@ def parse_step(text: str, origin: str) -> Step:
     Raises:
         UnfitError: For unknown programs, wildcards or unsafe paths.
     """
-    words = split_cmd_words(text)
+    try:
+        words = split_cmd_words(text)
+    except UnfitError as error:
+        raise UnfitError(f"{origin}: {error}: {text}") from error
     if not words:
         raise UnfitError(f"{origin}: empty command")
     head, args = words[0], tuple(words[1:])
@@ -1779,7 +1838,10 @@ def parse_shell_step(text: str, origin: str) -> Step:
     Raises:
         UnfitError: For other commands, unknown switches or unsafe paths.
     """
-    words = split_cmd_words(text)
+    try:
+        words = split_cmd_words(text)
+    except UnfitError as error:
+        raise UnfitError(f"{origin}: {error}: {text}") from error
     command = words[0].lower() if words else ""
     if command not in SHELL_COMMANDS:
         raise UnfitError(f"{origin}: unsupported command: {text}")
@@ -1802,7 +1864,10 @@ def is_control_line(line: str) -> bool:
         line: One stripped script line.
 
     Returns:
-        True for empty lines, comments, labels, ``goto`` and ``if ... goto``.
+        True for empty lines, comments, labels, ``goto`` and lines that are
+        nothing but ``if [not] exist FILE goto LABEL``. Any other ``if`` is
+        not a control line, so it fails as an unsupported command instead of
+        silently dropping the commands it holds.
     """
     lowered = line.lower()
     return (
@@ -1810,7 +1875,7 @@ def is_control_line(line: str) -> bool:
         or line.startswith(":")
         or lowered in {"rem", "@echo off", "echo off"}
         or lowered.startswith(("rem ", "goto ", "@rem "))
-        or (lowered.startswith("if ") and " goto " in f"{lowered} ")
+        or IF_EXIST_GOTO.match(line) is not None
     )
 
 
@@ -1842,10 +1907,17 @@ def check_echo(line: str, origin: str, markers: frozenset[str]) -> None:
         markers: File names from :func:`wait_markers`.
 
     Raises:
-        UnfitError: When the echo writes any other file, which unfit cannot replay.
+        UnfitError: When the echo writes any other file, which unfit cannot
+            replay, or chains, pipes or redirects anything else.
     """
     match = ECHO_REDIRECT.search(line)
-    if match and PureWindowsPath(match.group(1)).name.lower() not in markers:
+    body = line[: match.start()] if match else line
+    if unquoted_operator(body) is not None:
+        raise UnfitError(f"{origin}: echo runs more than an echo: {line}")
+    if match and (
+        "%" in match.group(1)
+        or PureWindowsPath(match.group(1)).name.lower() not in markers
+    ):
         raise UnfitError(f"{origin}: echo writes a file unfit does not replay: {line}")
 
 
@@ -2242,6 +2314,16 @@ def remove_tree(path: Path) -> bool:
     return True
 
 
+def remove_empty_folder(path: Path) -> None:
+    """Remove a folder only when it is empty; anything else is left alone.
+
+    Args:
+        path: Folder to remove.
+    """
+    with contextlib.suppress(OSError):
+        path.rmdir()
+
+
 def raw_copy(source: Path, target: Path, options: Mapping[str, int]) -> None:
     """Do what ``raw.exe IN OUT -ioff -ilen -ooff`` does, without truncating OUT.
 
@@ -2331,8 +2413,158 @@ def run_tool(command: Sequence[str], cwd: Path, *, wine: bool) -> None:
         )
 
 
+def journal_path(root: Path, relative: str) -> Path | None:
+    """Turn a path from an undo journal back into a path inside ``root``.
+
+    The journal lives in the game folder, which a pack's volumes fill, so its
+    paths are checked like a script's before anything is moved.
+
+    Args:
+        root: Unpacked folder.
+        relative: A POSIX path relative to ``root``, as the journal stores it.
+
+    Returns:
+        The path, or None when it is absolute, uses ``..`` or leaves ``root``
+        through a link.
+    """
+    pure = PurePosixPath(relative)
+    if pure.is_absolute() or ".." in pure.parts or not pure.parts:
+        return None
+    path = root / pure
+    resolved_root = root.resolve()
+    resolved = path.parent.resolve()
+    if resolved != resolved_root and resolved_root not in resolved.parents:
+        return None
+    return path
+
+
+def record_undo(trash: Path, root: Path, moved: Path, original: Path) -> None:
+    """Note in a chain's journal where a file is about to go and where it was.
+
+    The entry is written before the rename, so a run killed in between
+    leaves an entry whose file never moved; undoing skips it.
+
+    Args:
+        trash: The chain's trash folder, which holds the journal.
+        root: Unpacked folder; paths are stored relative to it.
+        moved: Where the file or folder is about to be.
+        original: Where it is now.
+    """
+    trash.mkdir(parents=True, exist_ok=True)
+    entry = {
+        "moved": moved.relative_to(root).as_posix(),
+        "original": original.relative_to(root).as_posix(),
+    }
+    with (trash / UNDO_JOURNAL).open("a", encoding="utf-8") as journal:
+        journal.write(json.dumps(entry) + "\n")
+        journal.flush()
+        os.fsync(journal.fileno())
+
+
+def undo_journal(trash: Path, root: Path) -> bool:
+    """Put back everything a chain moved or deleted, newest first.
+
+    Args:
+        trash: The chain's trash folder.
+        root: Unpacked folder.
+
+    Returns:
+        True when every entry was undone (or the chain had committed, so
+        there is nothing to undo); False when something stayed in ``trash``.
+    """
+    journal = trash / UNDO_JOURNAL
+    try:
+        lines = journal.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return not any(trash.iterdir()) if trash.is_dir() else True
+    entries: list[tuple[Path, Path]] = []
+    for line in lines:
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError:
+            LOGGER.warning("%s: unreadable undo entry %r", journal, line)
+            return False
+        if entry == UNDO_COMMITTED:
+            return True
+        if not isinstance(entry, dict):
+            LOGGER.warning("%s: unexpected undo entry %r", journal, line)
+            return False
+        moved = journal_path(root, str(entry.get("moved", "")))
+        original = journal_path(root, str(entry.get("original", "")))
+        if moved is None or original is None:
+            LOGGER.warning("%s: undo entry leaves the destination: %r", journal, line)
+            return False
+        entries.append((moved, original))
+    complete = True
+    for moved, original in reversed(entries):
+        if not moved.exists() and not moved.is_symlink():
+            continue
+        try:
+            if moved.is_dir() and original.is_dir() and not original.is_symlink():
+                shutil.rmtree(original)
+            original.parent.mkdir(parents=True, exist_ok=True)
+            moved.replace(original)
+        except OSError as error:
+            LOGGER.warning("cannot put back %s: %s", original, error)
+            complete = False
+    return complete
+
+
+def commit_journal(trash: Path) -> None:
+    """Mark a chain as done, then drop the files it deleted.
+
+    Args:
+        trash: The chain's trash folder; nothing happens when it is missing.
+    """
+    if not trash.is_dir():
+        return
+    with (trash / UNDO_JOURNAL).open("a", encoding="utf-8") as journal:
+        journal.write(json.dumps(UNDO_COMMITTED) + "\n")
+        journal.flush()
+        os.fsync(journal.fileno())
+    remove_tree(trash)
+
+
+def restore_interrupted_chains(root: Path) -> bool:
+    """Undo chains a killed run left half done, before anything is planned.
+
+    Without this, a chain that had already deleted its inputs would look
+    finished on the next run and be skipped.
+
+    Args:
+        root: Unpacked folder.
+
+    Returns:
+        True when no unfinished chain is left in the trash folder.
+    """
+    trash_root = root / TRASH_DIR
+    if not trash_root.is_dir():
+        return True
+    clean = True
+    for trash in sorted(trash_root.iterdir()):
+        if not trash.is_dir():
+            continue
+        if undo_journal(trash, root):
+            remove_tree(trash)
+            print(f"post-install: cleaned up {trash.name}, left by an earlier run")
+            continue
+        LOGGER.error(
+            "post-install: %s holds files of an interrupted chain that unfit "
+            "cannot put back; move them back by hand, then delete it",
+            trash,
+        )
+        clean = False
+    remove_empty_folder(trash_root)
+    return clean
+
+
 class ChainRunner:
-    """Replays one chain inside its working folder."""
+    """Replays one chain inside its working folder.
+
+    Every file a chain deletes or overwrites goes to the chain's trash folder,
+    and every move is journalled, so a chain that fails is undone and leaves
+    the folder as it found it.
+    """
 
     def __init__(self, context: PostInstallContext, cwd: Path, trash: Path) -> None:
         """Bind the chain to its folder and a private folder for deleted files."""
@@ -2398,16 +2630,36 @@ class ChainRunner:
             chain: The chain to run.
 
         Raises:
-            UnfitError: When a step fails; deleted files stay in the trash folder.
+            UnfitError: When a step fails; the chain's changes are undone first.
         """
         for step in chain.steps:
             try:
                 self.run_step(step)
             except (UnfitError, OSError) as error:
-                kept = f"; deleted files kept in {self._trash}" if self._deleted else ""
-                raise UnfitError(f"{chain.origin}: {error}{kept}") from error
-        if self._deleted:
+                raise UnfitError(f"{chain.origin}: {error}{self.undo()}") from error
+        commit_journal(self._trash)
+
+    def undo(self) -> str:
+        """Put back what the failed chain moved or deleted.
+
+        Returns:
+            A note for the error message.
+        """
+        if not self._trash.is_dir():
+            return ""
+        if undo_journal(self._trash, self._context.root):
             remove_tree(self._trash)
+            return "; its changes were undone"
+        return f"; some changes could not be undone, see {self._trash}"
+
+    def record(self, moved: Path, original: Path) -> None:
+        """Journal a rename before it happens, so a failure can reverse it.
+
+        Args:
+            moved: Where the file or folder is about to be.
+            original: Where it is now.
+        """
+        record_undo(self._trash, self._context.root, moved, original)
 
     def run_step(self, step: Step) -> None:
         """Replay one command.
@@ -2498,7 +2750,11 @@ class ChainRunner:
         self.remove_folders(files.new_folders)
         in_place = step.tool in IN_PLACE_TOOLS or is_reimport(step)
         target = self.path(files.outputs[0]) if in_place else None
-        work = target.with_name(f"{target.name}.unfit-work") if target else None
+        work = (
+            self.contained(target.with_name(f"{target.name}{WORK_SUFFIX}"), step.tool)
+            if target
+            else None
+        )
         options = [arg for arg in step.args if arg.startswith("-")]
         operands: list[str] = []
         for arg in step.args:
@@ -2593,12 +2849,19 @@ class ChainRunner:
             if not found:
                 raise UnfitError(f"copy: no file matches {source}")
             files += found
-        partial = output.with_name(f"{output.name}.unfit-partial")
-        with partial.open("wb") as writer:
-            for path in files:
-                with path.open("rb") as reader:
-                    shutil.copyfileobj(reader, writer, CHUNK_SIZE)
-        partial.replace(output)
+        partial = self.contained(
+            output.with_name(f"{output.name}{PARTIAL_SUFFIX}"), target
+        )
+        try:
+            with partial.open("wb") as writer:
+                for path in files:
+                    with path.open("rb") as reader:
+                        shutil.copyfileobj(reader, writer, CHUNK_SIZE)
+            if output.is_file():
+                self.park(output)
+            partial.replace(output)
+        finally:
+            partial.unlink(missing_ok=True)
 
     def move(self, source: str, target: str) -> None:
         """Do what ``move /y SOURCE TARGET`` does: rename, replacing TARGET.
@@ -2620,13 +2883,27 @@ class ChainRunner:
             if found and not destination.is_dir():
                 raise UnfitError(f"move: {target} is not a folder for {source}")
             for path in found:
-                path.replace(destination / path.name)
+                self.rename(path, destination / path.name)
             return
         origin = self.path(source)
         if not origin.is_file():
             raise UnfitError(f"move: {source} is missing")
         if destination.is_dir():
             destination = destination / origin.name
+        self.rename(origin, self.contained(destination, target))
+
+    def rename(self, origin: Path, destination: Path) -> None:
+        """Move a file over another one, keeping the replaced file for undo.
+
+        Args:
+            origin: File to move.
+            destination: Its new path; an existing file there goes to the trash.
+        """
+        if destination == origin:
+            return
+        if destination.is_file():
+            self.park(destination)
+        self.record(destination, origin)
         origin.replace(destination)
 
     def matches(self, pattern: str) -> list[Path]:
@@ -2656,6 +2933,7 @@ class ChainRunner:
         parked = self._trash / f"{self._deleted}-{path.name}"
         while parked.exists():
             parked = parked.with_name(f"0{parked.name}")
+        self.record(parked, path)
         path.replace(parked)
 
 
@@ -2744,26 +3022,27 @@ def execute_batch(
         trash = trash_root / f"{batch.origin.replace(':', '-')}-{item.number}"
         ChainRunner(context, item.cwd, trash).run(item.chain)
 
-    if not batch.parallel or len(planned) <= 1:
-        for item in planned:
-            execute(item)
-            tally.ran += 1
-    else:
-        print(f"  {batch.origin}: {len(planned)} commands in parallel", flush=True)
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = [pool.submit(execute, item) for item in planned]
-            try:
-                for done, future in enumerate(as_completed(futures), 1):
-                    future.result()
-                    tally.ran += 1
-                    if done % 25 == 0 or done == len(futures):
-                        print(f"    {done}/{len(futures)}", flush=True)
-            except BaseException:
-                for future in futures:
-                    future.cancel()
-                raise
-    if trash_root.is_dir() and not any(trash_root.iterdir()):
-        trash_root.rmdir()
+    try:
+        if not batch.parallel or len(planned) <= 1:
+            for item in planned:
+                execute(item)
+                tally.ran += 1
+        else:
+            print(f"  {batch.origin}: {len(planned)} commands in parallel", flush=True)
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = [pool.submit(execute, item) for item in planned]
+                try:
+                    for done, future in enumerate(as_completed(futures), 1):
+                        future.result()
+                        tally.ran += 1
+                        if done % 25 == 0 or done == len(futures):
+                            print(f"    {done}/{len(futures)}", flush=True)
+                except BaseException:
+                    for future in futures:
+                        future.cancel()
+                    raise
+    finally:
+        remove_empty_folder(trash_root)
 
 
 def run_batch(
@@ -2836,9 +3115,11 @@ def run_post_install(
             is not installed.
     """
     try:
+        if not restore_interrupted_chains(dest):
+            return 1
         scripts = load_build_scripts(dest)
         actions = read_installer_commands(setup) if setup is not None else None
-    except UnfitError as error:
+    except (UnfitError, OSError) as error:
         LOGGER.error("post-install: not replayed, %s", error)
         return 1
     parallel = workers or max(1, (os.cpu_count() or 2) // 2)
@@ -3045,6 +3326,7 @@ SETUP_BLOCK_HEADER = struct.Struct("<IIB")
 SETUP_CHUNK_SIZE = 4096
 SETUP_CHUNK_CRC = struct.Struct("<I")
 LZMA_PROPS_SIZE = 5
+SETUP_HEADER_LIMIT = 64 * 1024 * 1024
 IFPS_MAGIC = b"IFPS"
 IFPS_CONSTANT = 0x01
 IFPS_TMP_LITERAL = re.compile(rb"\{tmp\}\\", re.IGNORECASE)
@@ -3179,13 +3461,20 @@ def decode_lzma1(payload: bytes) -> bytes:
         "lc": props % 9,
         "lp": props // 9 % 5,
         "pb": props // 45,
-        "dict_size": dict_size,
+        "dict_size": min(dict_size, SETUP_HEADER_LIMIT),
     }
-    decompressor = lzma.LZMADecompressor(lzma.FORMAT_RAW, filters=[lzma_filter])
     try:
-        return decompressor.decompress(payload[LZMA_PROPS_SIZE:])
+        decompressor = lzma.LZMADecompressor(lzma.FORMAT_RAW, filters=[lzma_filter])
+        header = decompressor.decompress(
+            payload[LZMA_PROPS_SIZE:], max_length=SETUP_HEADER_LIMIT
+        )
     except lzma.LZMAError as error:
         raise UnfitError(f"setup header does not decompress: {error}") from error
+    if not decompressor.eof and not decompressor.needs_input:
+        raise UnfitError(
+            f"setup header decompresses to more than {SETUP_HEADER_LIMIT} bytes"
+        )
+    return header
 
 
 def read_setup_header(setup: Path) -> bytes:
@@ -3201,32 +3490,64 @@ def read_setup_header(setup: Path) -> bytes:
         UnfitError: When the file is not such an installer or a checksum fails.
     """
     data = setup.read_bytes()
-    table = data.find(SETUP_LOADER_MAGIC)
-    fields_at = table + len(SETUP_LOADER_MAGIC)
-    if table < 0 or len(data) < fields_at + SETUP_LOADER_FIELDS.size:
-        raise UnfitError(f"{setup.name} has no Inno Setup loader table")
-    fields = SETUP_LOADER_FIELDS.unpack_from(data, fields_at)
-    version, offset0, table_crc = fields[0], fields[5], fields[7]
-    if version != 1 or zlib.crc32(data[table : fields_at + 28]) != table_crc:
-        raise UnfitError(f"{setup.name} has an unsupported Inno Setup loader table")
+    offset0 = find_setup_data(data, setup.name)
     if not data.startswith(SETUP_DATA_MAGIC, offset0):
         raise UnfitError(f"{setup.name} has no setup data where its loader points")
     position = offset0 + SETUP_ID_SIZE
-    header_crc, stored_size, compressed = SETUP_BLOCK_HEADER.unpack_from(data, position)
-    sizes = data[position + 4 : position + SETUP_BLOCK_HEADER.size]
     start = position + SETUP_BLOCK_HEADER.size
+    if len(data) < start:
+        raise UnfitError(f"{setup.name}: setup header is truncated")
+    header_crc, stored_size, compressed = SETUP_BLOCK_HEADER.unpack_from(data, position)
+    sizes = data[position + SETUP_CHUNK_CRC.size : start]
     block = data[start : start + stored_size]
     if zlib.crc32(sizes) != header_crc or len(block) != stored_size:
         raise UnfitError(f"{setup.name}: setup header is damaged")
     payload = bytearray()
     for offset in range(0, stored_size, SETUP_CHUNK_SIZE + SETUP_CHUNK_CRC.size):
-        (chunk_crc,) = SETUP_CHUNK_CRC.unpack_from(block, offset)
         chunk_start = offset + SETUP_CHUNK_CRC.size
+        if chunk_start >= stored_size:
+            raise UnfitError(f"{setup.name}: setup header ends inside a chunk")
+        (chunk_crc,) = SETUP_CHUNK_CRC.unpack_from(block, offset)
         chunk = block[chunk_start : chunk_start + SETUP_CHUNK_SIZE]
         if zlib.crc32(chunk) != chunk_crc:
             raise UnfitError(f"{setup.name}: setup header chunk fails its checksum")
         payload += chunk
     return decode_lzma1(bytes(payload)) if compressed else bytes(payload)
+
+
+def find_setup_data(data: bytes, name: str) -> int:
+    """Find the offset of the setup data through Inno Setup's loader table.
+
+    The magic bytes can also occur in the loader's code, so every occurrence
+    is tried and the first one whose table checksum matches wins.
+
+    Args:
+        data: The whole ``setup.exe``.
+        name: The file name, for error messages.
+
+    Returns:
+        The offset of the setup data (``offset0`` in the loader table).
+
+    Raises:
+        UnfitError: When no occurrence holds a valid version 1 loader table.
+    """
+    checked_size = SETUP_LOADER_FIELDS.size - SETUP_CHUNK_CRC.size
+    table = data.find(SETUP_LOADER_MAGIC)
+    found_any = False
+    while table >= 0:
+        fields_at = table + len(SETUP_LOADER_MAGIC)
+        if len(data) < fields_at + SETUP_LOADER_FIELDS.size:
+            break
+        found_any = True
+        fields = SETUP_LOADER_FIELDS.unpack_from(data, fields_at)
+        version, offset0, table_crc = fields[0], fields[5], fields[7]
+        checked = data[table : fields_at + checked_size]
+        if version == 1 and zlib.crc32(checked) == table_crc:
+            return int(offset0)
+        table = data.find(SETUP_LOADER_MAGIC, table + 1)
+    if found_any:
+        raise UnfitError(f"{name} has an unsupported Inno Setup loader table")
+    raise UnfitError(f"{name} has no Inno Setup loader table")
 
 
 def literal_type(code: bytes) -> bytes | None:
@@ -3314,6 +3635,8 @@ def parse_installer_command(
         if "{" in window[3]:
             raise UnfitError("Inno Setup constants in arguments are not supported")
         parts = split_and_chain(text)
+        for part in parts[1:]:
+            reject_cmd_operators(part)
         step = Step(tool, tuple(split_cmd_words(parts[0])[1:]), exe)
         files = step_files(step)
         for operand in (*files.inputs, *files.outputs, *files.new_folders):
@@ -3350,8 +3673,11 @@ def parse_shell_command(
     if folder is None:
         return None
     parts = split_and_chain(text)
-    if "{" in text or any(
-        shell_command_name(part) not in SHELL_COMMANDS for part in parts
+    if (
+        "{" in text
+        or "%" in text
+        or any(unquoted_operator(part) is not None for part in parts)
+        or any(shell_command_name(part) not in SHELL_COMMANDS for part in parts)
     ):
         return None
     workdir = folder.group(1) or ""
@@ -4299,8 +4625,7 @@ def replay_installer_commands(
         return 1
     finally:
         remove_tree(staging)
-        if trash_root.is_dir() and not any(trash_root.iterdir()):
-            trash_root.rmdir()
+        remove_empty_folder(trash_root)
     print_tally(replayer.tally)
     return 0
 
@@ -4314,11 +4639,30 @@ def check_destination(pack_dir: Path, dest: Path, *, overwrite: bool) -> None:
         overwrite: Allow a non-empty destination.
 
     Raises:
-        UnfitError: When the destination is inside the pack or not empty.
+        UnfitError: When the destination is inside the pack, holds the pack,
+            or is not empty.
+    """
+    check_separate(pack_dir, dest)
+    confirm_overwrite(dest, overwrite=overwrite)
+
+
+def check_separate(pack_dir: Path, dest: Path) -> None:
+    """Make sure the pack and the game folder do not contain each other.
+
+    A game folder that holds the pack would have the pack's own files
+    searched, patched and cleaned up as if they were game files.
+
+    Args:
+        pack_dir: The repack folder.
+        dest: Destination or unpacked folder.
+
+    Raises:
+        UnfitError: When one folder is inside the other.
     """
     if dest == pack_dir or pack_dir in dest.parents:
         raise UnfitError(f"destination is inside the pack: {dest}")
-    confirm_overwrite(dest, overwrite=overwrite)
+    if dest in pack_dir.parents:
+        raise UnfitError(f"the pack is inside the destination: {pack_dir}")
 
 
 def confirm_overwrite(dest: Path, *, overwrite: bool) -> None:
@@ -4560,60 +4904,77 @@ def parse_arc_tool_files(text: str) -> set[str]:
     return names
 
 
+def top_level_names(folder: Path) -> frozenset[str]:
+    """Return the lowercase names of the entries directly in a folder.
+
+    Args:
+        folder: The folder; a missing one has no entries.
+
+    Returns:
+        The names, so entries that were there before unpacking are kept.
+    """
+    if not folder.is_dir():
+        return frozenset()
+    return frozenset(entry.name.lower() for entry in folder.iterdir())
+
+
+def unowned_top_level(dest: Path, wanted: set[str], *, folders: bool) -> list[Path]:
+    """Top-level entries named in ``wanted`` that do not belong to the game.
+
+    An entry that ``_Redist/fitgirl.md5`` lists (or lists files in) belongs to
+    the game.
+
+    Args:
+        dest: Unpacked folder.
+        wanted: Lowercase names to look for.
+        folders: Look for folders instead of files.
+
+    Returns:
+        Matching entries, sorted.
+    """
+    if not wanted or not dest.is_dir():
+        return []
+    manifest = destination_manifest(dest) or {}
+    owned = {PurePosixPath(path).parts[0].lower() for path in manifest}
+    return sorted(
+        entry
+        for entry in dest.iterdir()
+        if (entry.is_dir() if folders else entry.is_file())
+        and entry.name.lower() in wanted
+        and entry.name.lower() not in owned
+    )
+
+
 def find_tool_files(dest: Path, names: set[str]) -> list[Path]:
     """Unpacked top-level files that arc.ini runs as tools.
 
-    A file that ``_Redist/fitgirl.md5`` lists belongs to the game and is never
-    treated as a tool. A name without an extension also matches ``name.exe``,
-    the way Wine resolves it.
+    A name without an extension also matches ``name.exe``, the way Wine
+    resolves it.
 
     Args:
         dest: Unpacked folder.
         names: Program names from :func:`parse_arc_tool_files`.
 
     Returns:
-        Matching files, sorted.
+        Matching files, sorted; see :func:`unowned_top_level`.
     """
     wanted = {name.lower() for name in names}
     wanted |= {f"{name}.exe" for name in wanted if "." not in name}
-    if not wanted or not dest.is_dir():
-        return []
-    manifest = destination_manifest(dest) or {}
-    owned = {PurePosixPath(path).parts[0].lower() for path in manifest}
-    return sorted(
-        entry
-        for entry in dest.iterdir()
-        if entry.is_file()
-        and entry.name.lower() in wanted
-        and entry.name.lower() not in owned
-    )
+    return unowned_top_level(dest, wanted, folders=False)
 
 
 def find_tool_dirs(dest: Path, names: set[str]) -> list[Path]:
     """Unpacked top-level folders that arc.ini uses as tool folders.
-
-    A folder that ``_Redist/fitgirl.md5`` lists files in belongs to the game
-    and is never treated as a tool folder.
 
     Args:
         dest: Unpacked folder.
         names: Folder names from :func:`parse_arc_tool_dirs`.
 
     Returns:
-        Matching folders, sorted.
+        Matching folders, sorted; see :func:`unowned_top_level`.
     """
     wanted = {name.lower() for name in names}
-    if not wanted or not dest.is_dir():
-        return []
-    manifest = destination_manifest(dest) or {}
-    owned = {PurePosixPath(path).parts[0].lower() for path in manifest}
-    return sorted(
-        entry
-        for entry in dest.iterdir()
-        if entry.is_dir()
-        and entry.name.lower() in wanted
-        and entry.name.lower() not in owned
-    )
+    return unowned_top_level(dest, wanted, folders=True)
 
 
 def remove_tool_file(path: Path) -> bool:
@@ -4634,22 +4995,29 @@ def remove_tool_file(path: Path) -> bool:
 
 
 def remove_tool_dirs(
-    dest: Path, tool_dirs: Sequence[Path], tool_files: Sequence[Path] = ()
+    dest: Path,
+    tool_dirs: Sequence[Path],
+    tool_files: Sequence[Path] = (),
+    keep: frozenset[str] = frozenset(),
 ) -> None:
     """Delete installer tool folders and files from the game folder.
 
     Only done when ``_Redist/fitgirl.md5`` exists, since that is what shows
-    they are not part of the game.
+    they are not part of the game, and never for entries that were in the
+    folder before this run.
 
     Args:
         dest: Unpacked folder.
         tool_dirs: Folders from :func:`find_tool_dirs`.
         tool_files: Files from :func:`find_tool_files`.
+        keep: Lowercase names of top-level entries that predate this run.
     """
+    tool_dirs = [folder for folder in tool_dirs if folder.name.lower() not in keep]
+    tool_files = [path for path in tool_files if path.name.lower() not in keep]
     if not (tool_dirs or tool_files) or destination_manifest(dest) is None:
         return
     removed = [f"{folder.name}\\" for folder in tool_dirs if remove_tree(folder)]
-    removed += [file.name for file in tool_files if remove_tool_file(file)]
+    removed += [path.name for path in tool_files if remove_tool_file(path)]
     if removed:
         print(f"removed installer tools {', '.join(removed)} from the game folder")
 
@@ -4659,7 +5027,8 @@ class ExtractSession:
     """Everything one extraction run needs once the unpacked size is known.
 
     ``source`` is the folder handed to the extractor (see
-    :func:`extractor_source`).
+    :func:`extractor_source`); ``keep`` names the entries that were in the
+    destination before unpacking, which cleanup never removes.
     """
 
     source: Path
@@ -4668,6 +5037,7 @@ class ExtractSession:
     progress: ProgressTarget
     exclude: tuple[str, ...] = ()
     thread_fills: tuple[ThreadFill, ...] = ()
+    keep: frozenset[str] = frozenset()
 
     def unpack(
         self,
@@ -5174,10 +5544,11 @@ def unpack_volumes(session: ExtractSession) -> int:
                 "no installer tools from arc.ini were unpacked and no arc.ini "
                 "placeholders were left, so the failed volume(s) were not retried"
             )
+            code = code or 1
     finally:
         remove_tree(held)
     if code == 0:
-        remove_tool_dirs(dest, tool_dirs, tool_files)
+        remove_tool_dirs(dest, tool_dirs, tool_files, session.keep)
     else:
         LOGGER.error("extraction failed (status %s)", code)
     return code
@@ -5185,12 +5556,17 @@ def unpack_volumes(session: ExtractSession) -> int:
 
 @dataclasses.dataclass(frozen=True)
 class FinishSteps:
-    """Which finishing steps to run on an unpacked folder."""
+    """Which finishing steps to run on an unpacked folder.
+
+    ``keep`` names the top-level entries that were in the folder before this
+    run unpacked into it; temp-folder cleanup leaves them alone.
+    """
 
     setup: Path | None
     post_install: bool
     verify: bool
     extractor: Callable[[], Path] | None = None
+    keep: frozenset[str] = frozenset()
 
 
 def finish_destination(
@@ -5217,7 +5593,7 @@ def finish_destination(
         )
     verify_code = post_extract_verify(dest, bar) if steps.verify else 0
     if steps.post_install and steps.verify and post_code == verify_code == 0:
-        remove_temp_folders(dest, steps.setup)
+        remove_temp_folders(dest, steps.setup, steps.keep)
     print(
         "note: _Redist installers, registry entries and shortcuts are not "
         "applied - run the redistributables if the game needs them"
@@ -5225,18 +5601,23 @@ def finish_destination(
     return 0 if post_code == 0 and verify_code == 0 else 1
 
 
-def remove_temp_folders(dest: Path, setup: Path | None) -> None:
+def remove_temp_folders(
+    dest: Path, setup: Path | None, keep: frozenset[str] = frozenset()
+) -> None:
     r"""Remove the installer's temp folders once the game verified.
 
-    Those are the folder of the ``build*.bat`` scripts and the folders of
-    volumes the install script unpacks into ``{tmp}``; the extractor put them
-    in the game folder, where a real install never leaves them. A folder
-    stays when it is the game folder itself, when the manifest lists a file
-    in it, and when there is no manifest to prove the game complete.
+    Those are the folder that stands for ``{tmp}`` in the ``build*.bat``
+    scripts (the parent of their ``work`` folder) and the folders of volumes
+    the install script unpacks into ``{tmp}``; the extractor put them in the
+    game folder, where a real install never leaves them. A folder stays when
+    it is the game folder itself, when the manifest lists a file in it, when
+    it was in the folder before this run, and when there is no manifest to
+    prove the game complete.
 
     Args:
         dest: Unpacked folder that just verified clean.
         setup: The pack's installer, whose script names the ``{tmp}`` volumes.
+        keep: Lowercase names of top-level entries that predate this run.
     """
     manifest = destination_manifest(dest)
     if manifest is None:
@@ -5259,7 +5640,9 @@ def remove_temp_folders(dest: Path, setup: Path | None) -> None:
             continue
         name = folder.relative_to(dest).as_posix()
         prefix = f"{name.lower()}/"
-        if any(path.lower().startswith(prefix) for path in manifest):
+        if name.lower().split("/")[0] in keep or any(
+            path.lower().startswith(prefix) for path in manifest
+        ):
             continue
         if remove_tree(folder):
             removed.append(name)
@@ -5289,6 +5672,7 @@ def run_extract(
         if not options.skip_md5
         else ()
     )
+    keep = top_level_names(options.dest)
     with extractor_source(pack) as source:
         total = measure_unpacked_size(source, tools, options.log_path, exclude=exclude)
         ensure_free_space(options.dest, total)
@@ -5304,6 +5688,7 @@ def run_extract(
             ProgressTarget(bar, options.dest, total),
             exclude,
             read_thread_fills(pack.setup),
+            keep,
         )
         code = unpack_volumes(session)
     finish_code = finish_destination(
@@ -5315,6 +5700,7 @@ def run_extract(
             post_install=code == 0 and not options.skip_post_install,
             verify=not options.skip_verify,
             extractor=lambda: tools.extractor,
+            keep=keep,
         ),
     )
     if exclude:
@@ -5325,25 +5711,15 @@ def run_extract(
     return 0 if code == 0 and finish_code == 0 else 1
 
 
-def run_finish(
-    dest: Path,
-    wine: Path,
-    bar: ProgressBar,
-    *,
-    setup: Path | None,
-    skip_verify: bool,
-    extractor: Callable[[], Path] | None = None,
-) -> int:
+def run_finish(dest: Path, wine: Path, bar: ProgressBar, steps: FinishSteps) -> int:
     """Replay post-install steps on an already unpacked folder, then verify.
 
     Args:
         dest: Unpacked folder.
         wine: Wine binary for post-install helpers.
         bar: Progress renderer for hashing.
-        setup: The pack's installer, to replay its commands; None skips them.
-        skip_verify: Skip the check against ``_Redist/fitgirl.md5``.
-        extractor: Returns ``fitgirl-extractor.exe``, resolved only when the
-            install script unpacks an archive from the game folder.
+        steps: The installer whose commands to replay (None skips them),
+            whether to replay and verify, and how to get the extractor.
 
     Returns:
         0 when everything succeeded, 1 otherwise.
@@ -5353,18 +5729,8 @@ def run_finish(
     """
     if not dest.is_dir():
         raise UnfitError(f"not a directory: {dest}")
-    code = finish_destination(
-        dest,
-        wine,
-        bar,
-        FinishSteps(
-            setup=setup,
-            post_install=True,
-            verify=not skip_verify,
-            extractor=extractor,
-        ),
-    )
-    if code != 0 and setup is None:
+    code = finish_destination(dest, wine, bar, steps)
+    if code != 0 and steps.setup is None and steps.post_install:
         print(
             "note: commands in the pack's setup.exe were not checked; to replay "
             "them too, run: unfit --finish PACK_DIR -d DIR"
@@ -5399,7 +5765,8 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser.add_argument(
         "-d", "--dest", type=Path, help="where to unpack (default: ~/Games/<name>)"
     )
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
         "--check",
         action="store_true",
         help=(
@@ -5407,9 +5774,7 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
             "(FitGirl; DODI/generic packs ship no checksums)"
         ),
     )
-    parser.add_argument(
-        "--list", action="store_true", help="only list archive contents"
-    )
+    mode.add_argument("--list", action="store_true", help="only list archive contents")
     parser.add_argument(
         "--skip-md5", action="store_true", help="do not verify the .bin volumes"
     )
@@ -5424,7 +5789,7 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
             "in its setup.exe"
         ),
     )
-    parser.add_argument(
+    mode.add_argument(
         "--finish",
         action="store_true",
         help=(
@@ -5448,13 +5813,14 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser.add_argument(
         "--no-progress", action="store_true", help="disable progress rendering"
     )
-    parser.add_argument(
+    verbosity = parser.add_mutually_exclusive_group()
+    verbosity.add_argument(
         "-v", "--verbose", action="store_true", help="echo extractor detail"
     )
-    parser.add_argument(
+    verbosity.add_argument(
         "-q", "--quiet", action="store_true", help="hide extractor output"
     )
-    parser.add_argument(
+    mode.add_argument(
         "--dry-run", action="store_true", help="print commands, do nothing"
     )
     parser.add_argument(
@@ -5493,13 +5859,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                 finish_dir, setup = source, None
             else:
                 finish_dir, setup = args.dest.expanduser().resolve(), find_setup(source)
+                check_separate(source, finish_dir)
             return run_finish(
                 finish_dir,
                 detect_wine(args.wine),
                 bar,
-                setup=setup,
-                skip_verify=args.skip_verify,
-                extractor=functools.partial(ensure_extractor, args.extractor),
+                FinishSteps(
+                    setup=setup,
+                    post_install=not args.no_post_install,
+                    verify=not args.skip_verify,
+                    extractor=functools.partial(ensure_extractor, args.extractor),
+                ),
             )
         pack = find_pack_files(args.pack_dir.expanduser().resolve())
         if args.check:
@@ -5549,5 +5919,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 130
 
 
+def interrupt_on_termination() -> None:
+    """Turn SIGTERM and SIGHUP into KeyboardInterrupt so cleanup still runs.
+
+    Without this, closing the terminal or ``kill`` ends unfit at once and the
+    Wine process group it started keeps running in its own session.
+    """
+
+    def interrupt(signal_number: int, frame: object) -> None:
+        raise KeyboardInterrupt
+
+    for signal_number in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(signal_number, interrupt)
+
+
 if __name__ == "__main__":
+    interrupt_on_termination()
     raise SystemExit(main())

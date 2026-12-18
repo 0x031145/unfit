@@ -113,16 +113,16 @@ unfit --finish DIR              same, without the commands in setup.exe
 | `--list` | ask the extractor for the archive listing |
 | `--skip-md5` | skip volume verification (trusts the files) |
 | `--skip-verify` | skip the post-extraction verification |
-| `--no-post-install` | do not replay `work\build*.bat` or the install-script commands (see below) |
+| `--no-post-install` | do not replay `work\build*.bat` or the install-script commands (see below); with `--finish`, only verify |
 | `--finish` | work on an already unpacked folder: repair, replay post-install steps, verify. With `-d DIR`, the argument is the pack folder (its `setup.exe` is read for install-script commands) and `DIR` the unpacked folder |
-| `--overwrite` | allow a non-empty destination |
+| `--overwrite` | allow a non-empty destination; what was already there is never cleaned up as installer leftovers |
 | `--allow-partial` | skip damaged or missing required volumes instead of aborting (missing optional volumes are already ignored) |
 | `--extractor PATH` | use another `fitgirl-extractor.exe` |
 | `--wine PATH` | use another Wine binary |
 | `--no-progress` | no progress line (useful in logs) |
 | `-q, --quiet` | hide extractor output; unfit's own lines still print |
 | `-v, --verbose` | ask the extractor for per-file detail |
-| `--dry-run` | print the commands that would run |
+| `--dry-run` | print the commands that would run (cannot be combined with `--check`, `--list` or `--finish`) |
 
 Environment: `UNFIT_WINE`, `UNFIT_EXTRACTOR`, `UNFIT_DATA_DIR`,
 `UNFIT_STATE_DIR`.
@@ -249,11 +249,12 @@ Without these steps the rebuilt files and the archive fail verification.
 - `run.exe ... LIST ...`: the list's command chains run in parallel (half the
   CPU threads)
 - `del`: files are moved aside and removed only after their chain succeeds
-- labels, `goto`, `if not exist ... goto`, `countdown.exe` and `echo` markers
-  only sync scripts that the installer starts together, so they are skipped
+- labels, `goto`, lines that are only `if [not] exist FILE goto LABEL`,
+  `countdown.exe` and `echo` markers only sync scripts that the installer starts together, so they are skipped
   (unfit runs the scripts one after another)
 
-Anything else (other programs, wildcards, absolute paths, `..`) stops the
+Anything else (other programs, wildcards, absolute paths, `..`, `%`
+variables, and `&`, `|`, `<`, `>` or `^` outside quotes) stops the
 replay **before** anything runs, and the files stay as unpacked. The scripts
 never name their working folder, so `unfit` uses the one folder that holds
 every input a chain reads (names match case-insensitively, as on Windows).
@@ -263,8 +264,11 @@ verifies clean (`0 bad, 0 missing`), so `unfit --finish DIR` can replay them
 after a failure; then the folder is removed, as the installer removes its
 temp folder (it stays if `fitgirl.md5` lists a file in it).
 
-If a chain fails, the run stops. Files that chain had deleted stay in
-`DIR/.unfit-trash/`, and later scripts do not run.
+If a chain fails, the run stops and later scripts do not run. The failed
+chain is undone: every file it deleted, moved or overwrote is put back, so
+`unfit --finish` runs it again. Each chain keeps a journal of those changes in
+`DIR/.unfit-trash/`; if `unfit` is killed in the middle of a chain, the next
+run undoes it from the journal before it plans anything.
 
 ### Install-script commands
 

@@ -40,13 +40,13 @@ else:
 """
 
 # Stand-in for xdelta3: appends the patch to the source, and fails on a
-# source named bad.vid_, after the chain already deleted bad.vid.
+# broken patch, after the chain already deleted the packed file.
 FAKE_XDELTA = r"""#!/usr/bin/env python3
 import sys
 from pathlib import Path
 
 source, patch, output = (Path(arg) for arg in sys.argv[-3:])
-if source.name == "bad.vid_":
+if patch.read_bytes() == b"broken":
     print("xdelta3: broken patch")
     raise SystemExit(3)
 output.write_bytes(source.read_bytes() + patch.read_bytes())
@@ -201,6 +201,29 @@ def test_finish_twice_skips_what_already_ran(
     assert "3 ok, 0 bad, 0 missing" in output
 
 
+def test_finish_without_post_install_only_verifies(
+    tmp_path: Path, fake_wine: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    dest = build_unpacked(tmp_path)
+
+    code = unfit.main(
+        [
+            "--finish",
+            str(dest),
+            "--wine",
+            str(fake_wine),
+            "--no-progress",
+            "--no-post-install",
+        ]
+    )
+    output = capsys.readouterr().out
+
+    assert code == 1, "the packed files were not rebuilt, so they fail the check"
+    assert "post-install: replaying" not in output
+    assert (dest / "Game/media/a.vid").read_bytes() == b"PKD:clip-a"
+    assert (dest / "work/work/build01.bat").is_file()
+
+
 def test_a_failed_check_keeps_the_work_folder(
     tmp_path: Path, fake_wine: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -264,15 +287,19 @@ def test_missing_xdelta3_is_reported_before_anything_runs(
     assert (dest / "Game/placeholder.pak").is_file()
 
 
-def test_a_failing_chain_keeps_the_files_it_deleted(
+def add_bad_chain(dest: Path) -> None:
+    """Add a chain whose patch step fails after it deleted its input."""
+    write(dest / "Game/media/bad.vid", b"PKD:clip")
+    write(dest / "Game/media/bad.vid.x", b"broken")
+    with (dest / "work/work/fitgirl01.txt").open("ab") as handle:
+        handle.write(b"\r\n" + CHAIN.format(n="bad.vid").encode())
+
+
+def test_a_failing_chain_puts_back_the_files_it_deleted(
     tmp_path: Path, fake_wine: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     dest = build_unpacked(tmp_path)
-    work = dest / "work/work"
-    write(dest / "Game/media/bad.vid", b"PKD:broken")
-    write(dest / "Game/media/bad.vid.x", PATCH)
-    with (work / "fitgirl01.txt").open("ab") as handle:
-        handle.write(b"\r\n" + CHAIN.format(n="bad.vid").encode())
+    add_bad_chain(dest)
 
     code = finish(dest, fake_wine)
     errors = capsys.readouterr().err
@@ -280,11 +307,79 @@ def test_a_failing_chain_keeps_the_files_it_deleted(
     assert code == 1
     assert "post-install: failed at" in errors
     assert "xdelta3 exited with 3: xdelta3: broken patch" in errors
-    assert "deleted files kept in" in errors
-    assert not (dest / "Game/media/bad.vid").exists()
-    kept = list((dest / unfit.TRASH_DIR).rglob("*bad.vid"))
-    assert [path.read_bytes() for path in kept] == [b"PKD:broken"]
+    assert "its changes were undone" in errors
+    assert (dest / "Game/media/bad.vid").read_bytes() == b"PKD:clip"
+    assert not (dest / unfit.TRASH_DIR).exists()
     assert (dest / "Game/placeholder.pak").is_file(), "later scripts must not run"
+
+
+def test_a_chain_that_failed_runs_again_on_the_next_finish(
+    tmp_path: Path, fake_wine: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    dest = build_unpacked(tmp_path)
+    add_bad_chain(dest)
+    assert finish(dest, fake_wine) == 1
+    (dest / "Game/media/bad.vid.x").write_bytes(PATCH)
+    with (dest / "_Redist/fitgirl.md5").open("a") as manifest:
+        manifest.write(f"{md5(b'clip' + PATCH)} *..\\Game\\media\\bad.vid\n")
+    capsys.readouterr()
+
+    code = finish(dest, fake_wine)
+    output = capsys.readouterr().out
+
+    assert code == 0, output
+    assert (dest / "Game/media/bad.vid").read_bytes() == b"clip" + PATCH
+    assert "4 ok, 0 bad, 0 missing" in output
+
+
+def test_an_interrupted_chain_is_undone_before_the_next_run(tmp_path: Path) -> None:
+    dest = tmp_path / "game"
+    original = write(dest / "media/clip.vid", b"data")
+    trash = dest / unfit.TRASH_DIR / "build01.bat-1-0"
+    parked = trash / "1-clip.vid"
+    unfit.record_undo(trash, dest, parked, original)
+    original.replace(parked)
+    unfit.record_undo(trash, dest, dest / "never-moved", dest / "elsewhere")
+
+    assert unfit.restore_interrupted_chains(dest)
+
+    assert original.read_bytes() == b"data"
+    assert not (dest / unfit.TRASH_DIR).exists()
+
+
+def test_a_committed_chain_is_only_cleaned_up(tmp_path: Path) -> None:
+    dest = tmp_path / "game"
+    trash = dest / unfit.TRASH_DIR / "build01.bat-1-0"
+    parked = write(trash / "1-clip.vid", b"data")
+    unfit.record_undo(trash, dest, parked, dest / "media/clip.vid")
+    with (trash / unfit.UNDO_JOURNAL).open("a") as journal:
+        journal.write('"committed"\n')
+
+    assert unfit.restore_interrupted_chains(dest)
+
+    assert not (dest / "media/clip.vid").exists()
+    assert not (dest / unfit.TRASH_DIR).exists()
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        '{"moved": "x", "original": "../outside"}',
+        '{"moved": "x", "original": "/etc/passwd"}',
+    ],
+)
+def test_undo_journal_entries_cannot_leave_the_destination(
+    tmp_path: Path, entry: str
+) -> None:
+    dest = tmp_path / "game"
+    write(dest / "x", b"data")
+    trash = dest / unfit.TRASH_DIR / "chain"
+    write(trash / unfit.UNDO_JOURNAL, entry + "\n")
+
+    assert not unfit.restore_interrupted_chains(dest)
+
+    assert (dest / "x").read_bytes() == b"data"
+    assert not (tmp_path / "outside").exists()
 
 
 def test_extraction_without_scripts_is_a_no_op(

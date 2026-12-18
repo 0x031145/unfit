@@ -185,6 +185,37 @@ for path in sorted(destination.iterdir()):
     assert "partial extraction - skipped unusable volume(s): fg-02.bin" in output
 
 
+def test_a_failed_volume_fails_the_run_even_when_the_extractor_exits_0(
+    sandbox: Path,
+    pack: Path,
+    make_wine: Callable[[str], Path],
+    extractor_stub: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    wine = make_wine(
+        FAKE_WINE.replace(
+            "payload = destination",
+            'print("WARNING: fg-01.bin failed")\npayload = destination',
+        )
+    )
+
+    code = unfit.main(
+        [
+            str(pack),
+            "-d",
+            str(sandbox / "out"),
+            "--wine",
+            str(wine),
+            "--extractor",
+            str(extractor_stub),
+            "--no-progress",
+        ]
+    )
+
+    assert code == 1
+    assert "were not retried" in capsys.readouterr().err
+
+
 def test_optional_volume_does_not_block_extraction(
     sandbox: Path,
     make_pack: Callable[[str, Sequence[str]], Path],
