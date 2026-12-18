@@ -101,6 +101,15 @@ SPACE_MARGIN = 1 << 30
 PROGRESS_INTERVAL = 1.5
 REDRAW_INTERVAL = 0.2
 HASH_WORKERS = min(8, os.cpu_count() or 1)
+# Folders the extractor and unfit create inside the destination for their
+# own work; walks of the game folder never look into them.
+EXTRACTOR_WORK_DIR = ".fgtmp"
+TRASH_DIR = ".unfit-trash"
+TOOL_STAGING_DIR = ".unfit-tools"
+ARCHIVE_SCRATCH_DIR = ".unfit-unpack"
+SKIP_DIRS = frozenset(
+    {EXTRACTOR_WORK_DIR, TRASH_DIR, TOOL_STAGING_DIR, ARCHIVE_SCRATCH_DIR}
+)
 
 OPTIONAL_VOLUME_PREFIXES = ("fg-selective-", "fg-optional-")
 FITGIRL_VOLUME_GLOB = "fg-*.bin"
@@ -538,7 +547,44 @@ class ByteProgress:
         self._bar.render(done, self._total, self._label, self._start)
 
 
-def find_ignoring_case(root: Path, relative: str) -> Path | None:
+class FolderListings:
+    """Folder contents by lowercase name, each folder read once.
+
+    Only valid while nothing is created or renamed in those folders, e.g. for
+    one verification pass.
+    """
+
+    def __init__(self) -> None:
+        """Start with nothing read."""
+        self._names: dict[Path, dict[str, str]] = {}
+
+    def match(self, folder: Path, name: str) -> Path | None:
+        """Find the entry of ``folder`` whose name matches ``name`` ignoring case.
+
+        When several entries differ only in case, the first in sorted order
+        wins, so the choice does not depend on directory order.
+
+        Args:
+            folder: The folder to look in.
+            name: One path component.
+
+        Returns:
+            The entry, or None when there is none or the folder is unreadable.
+        """
+        names = self._names.get(folder)
+        if names is None:
+            names = {}
+            with contextlib.suppress(OSError):
+                for entry in sorted(os.listdir(folder)):
+                    names.setdefault(entry.lower(), entry)
+            self._names[folder] = names
+        actual = names.get(name.lower())
+        return folder / actual if actual is not None else None
+
+
+def find_ignoring_case(
+    root: Path, relative: str, listings: FolderListings | None = None
+) -> Path | None:
     """Locate ``relative`` under ``root`` the way Windows would, ignoring case.
 
     The extractor runs under Wine, which matches names without regard to case,
@@ -548,27 +594,16 @@ def find_ignoring_case(root: Path, relative: str) -> Path | None:
     Args:
         root: Folder the path is relative to.
         relative: Path with ``/`` separators, as in the checksum list.
+        listings: Folder listings to reuse within one pass.
 
     Returns:
         The existing path, or None when some component has no match.
     """
-    path = root
-    for part in PurePosixPath(relative).parts:
-        candidate = path / part
-        if not candidate.exists():
-            try:
-                matches = [
-                    entry
-                    for entry in path.iterdir()
-                    if entry.name.lower() == part.lower()
-                ]
-            except OSError:
-                return None
-            if not matches:
-                return None
-            candidate = matches[0]
-        path = candidate
-    return path
+    try:
+        path = resolve_case_insensitive(root, relative, listings)
+    except UnfitError:
+        return None
+    return path if path.exists() else None
 
 
 def verify_against_manifest(
@@ -592,8 +627,9 @@ def verify_against_manifest(
         Which entries matched, differed or were missing.
     """
     present: dict[str, Path] = {}
+    listings = FolderListings()
     for relative in manifest:
-        found = find_ignoring_case(root, relative)
+        found = find_ignoring_case(root, relative, listings)
         if found is not None and found.is_file():
             present[relative] = found
     total = sum(path.stat().st_size for path in present.values())
@@ -674,17 +710,18 @@ def plan_root_fixups(root: Path, manifest: Mapping[str, str]) -> list[Move]:
         Moves to apply, source and target paths absolute under ``root``.
     """
     listed = {relative.lower() for relative in manifest}
+    listings = FolderListings()
     claimed: dict[Path, Path] = {}
     digests: dict[Path, str] = {}
     moves: list[Move] = []
     for relative, expected in sorted(manifest.items()):
-        if find_ignoring_case(root, relative) is not None:
+        if find_ignoring_case(root, relative, listings) is not None:
             continue
-        target = resolve_case_insensitive(root, relative)
+        target = resolve_case_insensitive(root, relative, listings)
         parts = PurePosixPath(relative).parts
         for start in range(1, len(parts)):
             tail = "/".join(parts[start:])
-            source = find_ignoring_case(root, tail)
+            source = find_ignoring_case(root, tail, listings)
             if source is None or not source.is_file() or tail.lower() in listed:
                 continue
             if source not in digests:
@@ -715,22 +752,21 @@ def apply_moves(moves: Sequence[Move]) -> None:
             shutil.move(str(move.source), str(move.target))
 
 
-def directory_size(root: Path, exclude: str = ".fgtmp") -> int:
-    """Total bytes of regular files under ``root``, skipping ``exclude``.
+def directory_size(root: Path) -> int:
+    """Total bytes of regular files under ``root``, skipping work folders.
 
     Files that disappear while the folder is walked (the extractor writes and
-    deletes temporary files) are not counted.
+    deletes temporary files) are not counted, nor are :data:`SKIP_DIRS`.
 
     Args:
         root: Folder to measure.
-        exclude: Folder name to skip at any depth.
 
     Returns:
         The size in bytes.
     """
     total = 0
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [name for name in dirnames if name != exclude]
+        dirnames[:] = [name for name in dirnames if name not in SKIP_DIRS]
         for filename in filenames:
             with contextlib.suppress(OSError):
                 total += os.stat(os.path.join(dirpath, filename)).st_size
@@ -1089,14 +1125,22 @@ class ProgressTarget:
 def watch_progress(progress: ProgressTarget, stop: threading.Event) -> None:
     """Redraw the progress line from the folder size until ``stop`` is set.
 
+    Files that were there before the run do not count, and a folder that
+    takes long to measure is measured less often, so the walk never takes
+    more than a fifth of the time.
+
     Args:
         progress: Folder to measure and the size it grows towards.
         stop: Set when the command has ended.
     """
     start = time.monotonic()
-    while not stop.wait(PROGRESS_INTERVAL):
-        size = directory_size(progress.dest)
+    baseline = directory_size(progress.dest)
+    interval = PROGRESS_INTERVAL
+    while not stop.wait(interval):
+        measured = time.monotonic()
+        size = max(directory_size(progress.dest) - baseline, 0)
         progress.bar.render(size, progress.total, "unpacking", start)
+        interval = max(PROGRESS_INTERVAL, (time.monotonic() - measured) * 4)
 
 
 def relay_output(
@@ -1268,13 +1312,15 @@ def destination_manifest(dest: Path) -> dict[str, str] | None:
     return read_md5_manifest(manifest_path)
 
 
-def repair_layout(dest: Path) -> None:
+def repair_layout(dest: Path, manifest: Mapping[str, str] | None = None) -> None:
     """Move manifest files that unpacked to the root into their subfolder.
 
     Args:
         dest: Unpacked folder.
+        manifest: Its parsed ``_Redist/fitgirl.md5``; read when not given.
     """
-    manifest = destination_manifest(dest)
+    if manifest is None:
+        manifest = destination_manifest(dest)
     if manifest is None:
         return
     moves = plan_root_fixups(dest, manifest)
@@ -1302,7 +1348,7 @@ def post_extract_verify(dest: Path, bar: ProgressBar) -> int:
         )
         return 0
 
-    repair_layout(dest)
+    repair_layout(dest, manifest)
     report = verify_against_manifest(dest, manifest, bar)
     print(f"verified {report.total} files: {describe_report(report)}")
     for entry in report.bad:
@@ -1354,15 +1400,14 @@ IF_EXIST_GOTO = re.compile(
     r'^if\s+(?:not\s+)?exist\s+(?:"[^"]*"|[^"\s]+)\s+goto\s+:?[^\s&|<>^]+$',
     re.IGNORECASE,
 )
-TRASH_DIR = ".unfit-trash"
 UNDO_JOURNAL = ".unfit-journal"
 UNDO_COMMITTED = "committed"
 PARTIAL_SUFFIX = ".unfit-partial"
 WORK_SUFFIX = ".unfit-work"
 SCRATCH_SUFFIXES = (PARTIAL_SUFFIX, WORK_SUFFIX)
-SKIP_DIRS = frozenset({".fgtmp", TRASH_DIR})
 SCRIPT_SEARCH_DEPTH = 3
 TOOL_OUTPUT_LINES = 3
+CHAIN_CACHE_SIZE = 65536
 
 
 class Step(NamedTuple):
@@ -2099,15 +2144,19 @@ def parse_run_list(step: Step, origin: str, scripts_root: Path) -> Batch:
     return Batch(origin, tuple(chains), parallel=True)
 
 
-def resolve_case_insensitive(base: Path, relative: str) -> Path:
+def resolve_case_insensitive(
+    base: Path, relative: str, listings: FolderListings | None = None
+) -> Path:
     """Resolve a Windows-style relative path below ``base`` like Windows would.
 
-    Existing components are matched without regard to case; missing ones are
-    kept as written so outputs can be created.
+    Existing components are matched without regard to case, the exact
+    spelling first; missing ones are kept as written so outputs can be
+    created. ``/`` separates components as well as ``\\``.
 
     Args:
         base: Folder the path is relative to.
         relative: Windows-style relative path.
+        listings: Folder listings to reuse while nothing changes on disk.
 
     Returns:
         The resolved path, which may not exist yet.
@@ -2118,6 +2167,7 @@ def resolve_case_insensitive(base: Path, relative: str) -> Path:
     pure = PureWindowsPath(relative)
     if pure.drive or pure.root:
         raise UnfitError(f"absolute path in post-install script: {relative}")
+    names = listings or FolderListings()
     current = base
     for part in pure.parts:
         if part == ".":
@@ -2126,11 +2176,7 @@ def resolve_case_insensitive(base: Path, relative: str) -> Path:
             raise UnfitError(f"'..' in post-install script path: {relative}")
         candidate = current / part
         if not candidate.exists() and current.is_dir():
-            lowered = part.lower()
-            for entry in current.iterdir():
-                if entry.name.lower() == lowered:
-                    candidate = entry
-                    break
+            candidate = names.match(current, part) or candidate
         current = candidate
     return current
 
@@ -2272,8 +2318,11 @@ class FileIndex:
         return folders
 
 
-def chain_probes(chain: Chain) -> list[str]:
+@functools.lru_cache(maxsize=CHAIN_CACHE_SIZE)
+def chain_probes(chain: Chain) -> tuple[str, ...]:
     """Return the inputs a chain needs that no earlier step creates.
+
+    Planning asks this several times per chain, so results are cached.
 
     Args:
         chain: The chain to inspect.
@@ -2292,10 +2341,11 @@ def chain_probes(chain: Chain) -> list[str]:
         produced.update(
             PureWindowsPath(name).as_posix().lower() for name in files.outputs
         )
-    return probes
+    return tuple(probes)
 
 
-def chain_folder_probes(chain: Chain) -> list[str]:
+@functools.lru_cache(maxsize=CHAIN_CACHE_SIZE)
+def chain_folder_probes(chain: Chain) -> tuple[str, ...]:
     """Return the folders a chain reads (``fgpack.exe -w -r`` reads one).
 
     Args:
@@ -2304,7 +2354,7 @@ def chain_folder_probes(chain: Chain) -> list[str]:
     Returns:
         The folder paths as written in the script.
     """
-    return [folder for step in chain.steps for folder in step_files(step).folders]
+    return tuple(folder for step in chain.steps for folder in step_files(step).folders)
 
 
 def chain_folders(index: FileIndex, chain: Chain) -> set[str]:
@@ -2345,11 +2395,26 @@ def locate_chain(index: FileIndex, chain: Chain) -> str | None:
     Raises:
         UnfitError: When several folders fit.
     """
-    folders = chain_folders(index, chain)
+    return single_folder(chain, chain_folders(index, chain))
+
+
+def single_folder(chain: Chain, folders: set[str]) -> str | None:
+    """Pick the one candidate folder of a chain.
+
+    Args:
+        chain: The chain, for the message.
+        folders: Candidates from :func:`chain_folders`.
+
+    Returns:
+        The folder, or None when there is none.
+
+    Raises:
+        UnfitError: When several folders fit.
+    """
     if len(folders) > 1:
         listing = ", ".join(sorted(folder or "." for folder in folders))
         raise UnfitError(f"{chain.origin}: inputs found in several folders: {listing}")
-    return folders.pop() if folders else None
+    return next(iter(folders), None)
 
 
 def probes_exist(folder: Path, chain: Chain) -> bool:
@@ -3123,21 +3188,24 @@ def plan_batch(
         UnfitError: When a chain fits several folders.
     """
     planned: list[PlannedChain] = []
+    fresh = False
     for number, chain in enumerate(batch.chains):
         folders = chain_folders(index, chain)
         usable = len(folders) == 1 and probes_exist(
             context.root / next(iter(folders)), chain
         )
-        if not usable:
+        if not usable and not fresh:
             index = FileIndex(context.root)
-        if not chain_probes(chain) and len(chain_folders(index, chain)) > 1:
+            fresh = True
+            folders = chain_folders(index, chain)
+        if not chain_probes(chain) and len(folders) > 1:
             LOGGER.warning(
                 "%s: skipped, the files it deletes are in several folders",
                 chain.origin,
             )
             tally.skipped += 1
             continue
-        folder = locate_chain(index, chain)
+        folder = single_folder(chain, folders)
         if folder is None:
             tally.skipped += 1
             continue
@@ -3498,7 +3566,6 @@ INSTALLER_TMP = "{tmp}\\"
 BATCH_CALL = "/c call"
 BATCH_NOISE = re.compile(r"^(?:echo\s+off|rem(?:\s.*)?|::.*|pause)$", re.IGNORECASE)
 BATCH_EXIT = re.compile(r"^exit(?:\s+/b)?(?:\s+0)?$", re.IGNORECASE)
-ARCHIVE_SCRATCH_DIR = ".unfit-unpack"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -4584,14 +4651,61 @@ def read_installer_commands(setup: Path) -> list[InstallerAction] | None:
         UnfitError: When a known tool is called in a way unfit cannot replay.
     """
     try:
-        header = read_setup_header(setup)
+        stat = setup.stat()
+    except OSError as error:
+        LOGGER.warning("install script commands not checked: %s", error)
+        return None
+    actions = installer_commands(setup, stat.st_mtime_ns, stat.st_size)
+    return list(actions) if actions is not None else None
+
+
+@functools.lru_cache(maxsize=4)
+def installer_commands(
+    setup: Path, mtime_ns: int, size: int
+) -> tuple[InstallerAction, ...] | None:
+    """Parse an install script once per run and report what it skips once.
+
+    The modification time and size are part of the cache key, so a changed
+    file is read again.
+
+    Args:
+        setup: The pack's installer.
+        mtime_ns: Its modification time, for the cache key.
+        size: Its size, for the cache key.
+
+    Returns:
+        The actions, or None when the header cannot be read (logged).
+
+    Raises:
+        UnfitError: When a known tool is called in a way unfit cannot replay.
+    """
+    try:
+        literals = setup_literals(setup, mtime_ns, size)
     except (UnfitError, OSError) as error:
         LOGGER.warning("install script commands not checked: %s", error)
         return None
-    actions, others = parse_installer_commands(installer_literals(header))
+    actions, others = parse_installer_commands(literals)
     for tool in others:
         LOGGER.warning("%s also runs %s, which unfit does not replay", setup.name, tool)
-    return actions
+    return tuple(actions)
+
+
+@functools.lru_cache(maxsize=4)
+def setup_literals(setup: Path, mtime_ns: int, size: int) -> tuple[str, ...]:
+    """Read the string literals of an install script, once per run.
+
+    Args:
+        setup: The pack's installer.
+        mtime_ns: Its modification time, for the cache key.
+        size: Its size, for the cache key.
+
+    Returns:
+        The literals, see :func:`installer_literals`.
+
+    Raises:
+        UnfitError: When the setup header cannot be read.
+    """
+    return tuple(installer_literals(read_setup_header(setup)))
 
 
 def helper_programs(
@@ -5063,8 +5177,7 @@ def run_list(
 # looks up relative program names in the folder of the running .exe first, so
 # a copy of the extractor next to the tool folders can find them.
 
-EXTRACTOR_ARC_INI = PurePosixPath(".fgtmp/setup/tmp/arc.ini")
-TOOL_STAGING_DIR = ".unfit-tools"
+EXTRACTOR_ARC_INI = PurePosixPath(EXTRACTOR_WORK_DIR, "setup/tmp/arc.ini")
 ARC_POLL_INTERVAL = 0.2
 FAILED_VOLUME = re.compile(r"^WARNING: (\S.*?\.bin) failed\b", re.IGNORECASE)
 UNPACK_COMMAND = re.compile(
@@ -5413,7 +5526,6 @@ def retry_with_tools(
 
 THREAD_FILL_TOOL = "{tmp}\\fnr.exe"
 THREAD_FILL_ARGS = re.compile(r"^\s*([^\s\\/:]+)\s+(\w+)\s+([-+]?\d+)\s*$")
-EXTRACTOR_WORK_DIR = ".fgtmp"
 EXTRACTOR_TOOLS = PurePosixPath(EXTRACTOR_WORK_DIR, "setup/tmp")
 EXTRACTOR_TEMP = PurePosixPath(EXTRACTOR_WORK_DIR, "tmp")
 EXTRACTOR_UNPACKING = "==> Unpacking "
@@ -5467,11 +5579,12 @@ def read_thread_fills(setup: Path) -> tuple[ThreadFill, ...]:
         The fills; none when the setup header cannot be read (logged).
     """
     try:
-        header = read_setup_header(setup)
+        stat = setup.stat()
+        literals = setup_literals(setup, stat.st_mtime_ns, stat.st_size)
     except (UnfitError, OSError) as error:
         LOGGER.debug("install script not read for arc.ini fills: %s", error)
         return ()
-    return tuple(parse_thread_fills(installer_literals(header)))
+    return tuple(parse_thread_fills(literals))
 
 
 def pending_fills(tools: Path, fills: Sequence[ThreadFill]) -> list[ThreadFill]:

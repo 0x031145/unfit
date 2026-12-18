@@ -247,3 +247,63 @@ def test_copy_onto_a_source_spelled_in_other_case_appends(tmp_path: Path) -> Non
 
     assert (tmp_path / "A.bin").read_bytes() == b"headtail"
     assert not (tmp_path / unfit.TRASH_DIR / "t").exists()
+
+
+def test_names_differing_only_in_case_resolve_the_same_way_every_time(
+    tmp_path: Path,
+) -> None:
+    write(tmp_path / "data/x.pak")
+    write(tmp_path / "Data/x.pak")
+
+    assert unfit.find_ignoring_case(tmp_path, "data/x.pak") == tmp_path / "data/x.pak"
+    assert unfit.find_ignoring_case(tmp_path, "DATA/x.pak") == tmp_path / "Data/x.pak"
+
+
+def test_planning_rebuilds_the_file_index_at_most_once_per_batch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    chains = tuple(
+        unfit.Chain(f"list:{number}", (unfit.Step("raw.exe", (f"{number}.bin", "a")),))
+        for number in range(20)
+    )
+    batch = unfit.Batch("build01.bat:1", chains, parallel=True)
+    context = unfit.PostInstallContext(
+        root=tmp_path,
+        scripts_root=tmp_path,
+        wine=Path("wine"),
+        xdelta=Path("xdelta3"),
+        windows_root="Z:\\",
+    )
+    built: list[Path] = []
+    original = unfit.FileIndex
+
+    def counting_index(root: Path) -> unfit.FileIndex:
+        built.append(root)
+        return original(root)
+
+    monkeypatch.setattr(unfit, "FileIndex", counting_index)
+    tally = unfit.PostInstallTally()
+
+    planned, _ = unfit.plan_batch(context, batch, original(tmp_path), tally)
+
+    assert planned == []
+    assert tally.skipped == 20
+    assert len(built) == 1
+
+
+def test_the_install_script_is_decoded_once_per_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    setup = write(tmp_path / "setup.exe", b"stub")
+    calls: list[Path] = []
+
+    def fake_header(path: Path) -> bytes:
+        calls.append(path)
+        return b""
+
+    monkeypatch.setattr(unfit, "read_setup_header", fake_header)
+
+    assert unfit.read_installer_commands(setup) == []
+    assert unfit.read_installer_commands(setup) == []
+    assert unfit.read_thread_fills(setup) == ()
+    assert calls == [setup]
