@@ -69,8 +69,9 @@ mismatch, and calls `FreeArcExtract` in a worker process under Wine.
   `~/Library/Application Support/unfit/` on macOS, and checked against a
   pinned SHA-256.
 - `xdelta3`, only for packs whose post-install scripts apply xdelta patches.
-- `innoextract`, only for packs whose install script rebuilds files with
-  helpers it carries (see [Install-script commands](#install-script-commands)).
+- `innoextract`, only for packs whose install script rebuilds or unpacks
+  files after the volumes (see
+  [Install-script commands](#install-script-commands)).
 
 Both are packaged: `sudo dnf install xdelta innoextract` on Fedora,
 `sudo apt install xdelta3 innoextract` on Debian/Ubuntu,
@@ -262,26 +263,91 @@ cd {app}\Game\Content\Paks
 extra data into the archive in place. The extractor puts the inputs in the game
 root and never runs these commands, so the archive is simply missing.
 
+Some scripts go further: they rebuild sound banks, unpack a rebuilt archive
+into a folder of its own, then tidy up:
+
+```
+cd {app}\Game\Audio
+{tmp}\_Redist\builder.exe Music.bnk && del Music.bnk.map && del Music.bnk.sml && rd /q /s inner
+{tmp}\x5.exe -s-1g 000.fgpack Speech.fgpack.x5 Speech.fgpack && del Speech.fgpack.x5
+unarc.dll: unpack {app}\Game\Audio\Speech.fgpack into {app}\Game\Audio\Speech\
+del *.fgpack
+cd {app}\_Redist
+copy /b fitgirl.md5+*.addon && del *.addon
+```
+
+`builder.exe` joins `NAME.sml` with the pieces `NAME.map` lists (in `inner\`)
+into `NAME`. The `copy` adds the checksums of the optional volumes' files to
+`fitgirl.md5`, so they are verified too.
+
+Others patch archives in place, write a folder back into an archive, patch
+whole folders, and start the pack's `build*.bat` scripts in a folder they
+name, between the other steps:
+
+```
+cd {app}\Game\Paks
+{tmp}\work\build01.bat
+{tmp}\work\fgpack.exe -w -r Patch.pak DLC.pak DLC && rd /q /s DLC && del Patch.pak
+{tmp}\x2.exe DLC.pak DLC.pak.x2 && del DLC.pak.x2
+{tmp}\x5.exe 001.pak 001.pak.x5 001.pak_ && del 001.pak.x5 && move 001.pak_ 001.pak
+{tmp}\x5n.exe -s-2g -f . data.x5n . && del data.x5n
+```
+
+`x2.exe` patches its target in place; `fgpack.exe -w -r` (QuickBMS) writes
+the files of a folder back into an archive as a script describes it;
+`x5n.exe` is `hpatchz` with folder support, patching a folder in place
+(`-f . DIFF .`) or into a new folder (`. DIFF new`).
+
 `unfit` reads the compiled script from `setup.exe` without running it: it
 decodes the setup header (LZMA, with Inno Setup's chunk checksums) and walks
-the script's string literals, which are stored in program order. A command is
-the literal sequence `{app}\FOLDER\`, `/C `, `{tmp}\TOOL`, `ARGS`, `{cmd}`.
-Only `x5.exe` (options `-m`, `-s[-SIZE]`) and `x2n.exe` (three files), each
-optionally followed by `del`, are accepted; Inno constants, `..`, absolute
-paths or other programs in `ARGS` stop the replay before anything runs. Tools
-that only work on the installer's temp files (e.g. `fnr.exe` rewriting
-`arc.ini`) are ignored; other tools run in the game folder are reported.
+the script's string literals, which are stored in program order. It
+recognises these shapes:
+
+| Shape | Literals | Accepted |
+| --- | --- | --- |
+| helper | `{app}\FOLDER\`, `/C `, `{tmp}\[SUB\]TOOL`, `ARGS`, `{cmd}` | `x5.exe` (options `-m`, `-s[-SIZE]`), `x5n.exe` (also `-f`), `x2n.exe` (three files), `x2.exe` (two files), `builder.exe` (one file), `fgpack.exe -w -r SCRIPT ARCHIVE DIR`, each optionally followed by `del`, `rd` and `move` |
+| command | `{app}\FOLDER\`, `/C `, `COMMANDS`, `{cmd}` | `del` (`/q`, `/f`), `rd` (`/s`, `/q`), `copy` (`/b`, `/y`), `move` (`/y`), joined by `&&` |
+| build script | `{app}\FOLDER\`, `{tmp}\work\buildNN.bat` | the pack's script, run in `FOLDER` at this point |
+| batch call | `{app}\FOLDER\`, `/C call `, `{tmp}\NAME.bat`, `{cmd}` | a batch file from a `{tmp}` volume; each line a command as above |
+| archive | `{tmp}\arc.ini`, `{tmp}\unarc.dll`, `{app}\FOLDER\`, `{app}\ARCHIVE` | archives in the game folder |
+| volume | `{tmp}\arc.ini`, `{tmp}\unarc.dll`, `{app}\FOLDER\` or `[BASE,] {tmp}\`, `{src}\VOLUME.bin` | the extractor already unpacked it |
+
+Wildcards are accepted only in the last part of the files `del` removes,
+`copy` reads and `move` moves into a folder, so they stay inside `FOLDER`.
+Inno constants, `..`, absolute paths or other programs in `ARGS` stop the
+replay before anything runs. Tools that only work on the installer's temp
+files (e.g. `fnr.exe` rewriting `arc.ini`) are not replayed; other tools
+and commands run in the game folder are reported.
+
+A helper comes from `setup.exe` when the installer carries it, otherwise from
+the pack's `work` folder (`{tmp}\work\fgpack.exe`, unpacked from a volume).
+A volume the script unpacks into `{tmp}` with a BASE folder maps `{tmp}\NAME`
+to `BASE\NAME` in the game folder, where the extractor put it; that is where
+batch files are looked for.
 
 For each command, in order:
 
 1. inputs are looked for in `FOLDER`, then in the root; inputs in the root are
-   moved into `FOLDER`, where the installer would have unpacked them,
+   moved into `FOLDER`, where the installer would have unpacked them
+   (wildcard inputs only in `FOLDER`),
 2. if an input is missing (the command already ran, or an optional volume was
-   not unpacked), the command is skipped,
+   not unpacked), the command is skipped; so is a `del`/`rd` that finds
+   nothing to remove,
 3. otherwise the helper, unpacked from `setup.exe` with `innoextract` into
    `DEST/.unfit-tools/`, runs under Wine in `FOLDER`. An output left by an
    interrupted run is moved aside first, because `hpatchz` refuses to
-   overwrite it, and `del` works as in the scripts above.
+   overwrite it and a half-built bank is useless. Tools that change a file in
+   place (`x2.exe`, `fgpack.exe -w -r`) work on a copy (a reflink on btrfs
+   and XFS) that replaces the file only when the tool succeeds, so an
+   interrupted run can repeat. `del` and `rd` work as in the scripts above;
+   `copy` and `move` are done in Python, and `move` replaces its target.
+
+An archive is unpacked with the extractor: it is linked as a volume next to
+`setup.exe` in a staging folder, unpacked into `DEST/.unfit-unpack/`, and its
+files are moved into `FOLDER`. The extractor also copies the installer's own
+files (`_Redist\...`) into every destination; those are left out, using the
+list `innoextract --list` gives. The archive is then deleted, as the
+installer's unpacker does. A missing archive is skipped.
 
 `unfit --finish DIR` alone cannot read the installer; use
 `unfit --finish PACK_DIR -d DIR` on a folder unpacked by an older unfit.
@@ -289,10 +355,15 @@ For each command, in order:
 ## Limitations
 
 `unfit` does not run the repack's other install steps: redistributables in
-`_Redist\` (e.g. `vc_redist.x64.exe`), registry entries, shortcuts, or renames
-the install script performs on other files. Install the redistributables into
-the game's Wine prefix if the launcher needs them. Post-install steps that
-use commands other than the ones listed above are reported and not replayed.
+`_Redist\` (e.g. `vc_redist.x64.exe`), registry entries or shortcuts. Install
+the redistributables into the game's Wine prefix if the launcher needs them.
+Post-install steps that use commands other than the ones listed above are
+reported and not replayed.
+
+When an optional volume is left out, its files' checksums may still be added
+to `fitgirl.md5` (`copy /b fitgirl.md5+*.addon`): the extractor copies every
+`.addon` list the installer carries, whichever parts are present. Those files
+are then reported missing.
 Install-script commands are only found in Inno Setup 5.1.5+ installers whose
 loader table and setup header have the layout described above.
 

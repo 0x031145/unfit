@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import dataclasses
+import fnmatch
 import functools
 import hashlib
 import logging
@@ -1263,8 +1264,23 @@ def post_extract_verify(dest: Path, bar: ProgressBar) -> int:
 
 SCRIPT_PLACEHOLDER = re.compile(r"^fitgirl\d*-path\\", re.IGNORECASE)
 SCRIPT_GLOB = re.compile(r"^build\d*\.bat$", re.IGNORECASE)
-POST_INSTALL_TOOLS = frozenset({"fgpack.exe", "x.exe", "raw.exe", "run.exe"})
-INSTALLER_TOOLS = frozenset({"x5.exe", "x2n.exe"})
+POST_INSTALL_TOOLS = frozenset({"fgpack.exe", "x.exe", "raw.exe", "run.exe", "x5.exe"})
+INSTALLER_TOOLS = frozenset(
+    {"x5.exe", "x5n.exe", "x2n.exe", "builder.exe", "x2.exe", "fgpack.exe"}
+)
+# Tools that write a new output and refuse (or should not) reuse an old one.
+FRESH_OUTPUT_TOOLS = frozenset({"x5.exe", "builder.exe"})
+# Tools that change their target in place: they run on a copy, which replaces
+# the target only when the tool succeeds, so an interrupted run can repeat.
+IN_PLACE_TOOLS = frozenset({"x2.exe"})
+SHELL_COMMANDS = frozenset({"del", "rd", "copy", "move"})
+SHELL_FLAGS = {
+    "del": frozenset({"/q", "/f"}),
+    "rd": frozenset({"/q", "/s"}),
+    "copy": frozenset({"/b", "/y"}),
+    "move": frozenset({"/y"}),
+}
+WILDCARD_CHARS = frozenset("*?")
 TOOL_NOISE = re.compile(
     r"^(?:[0-9a-f]{4}:(?:fixme|err|warn|trace):|WARNING: radv is not a conformant)",
     re.IGNORECASE,
@@ -1309,6 +1325,8 @@ class StepFiles:
 
     inputs: tuple[str, ...]
     outputs: tuple[str, ...]
+    folders: tuple[str, ...] = ()
+    new_folders: tuple[str, ...] = ()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1483,6 +1501,74 @@ def hpatch_operands(args: Sequence[str]) -> tuple[str, str, str]:
     return positional[0], positional[1], positional[2]
 
 
+def hpatch_folder_operands(args: Sequence[str]) -> tuple[str, str, str]:
+    """Return ``(old, diff, new)`` for an ``x5n.exe`` folder patch.
+
+    ``x5n.exe`` is ``hpatchz`` built with folder support. FitGirl patches a
+    folder in place (``-f . DIFF .``) or into a new folder (``. DIFF new``).
+
+    Args:
+        args: Arguments after ``x5n.exe``.
+
+    Returns:
+        The old folder, the diff and the folder to write.
+
+    Raises:
+        UnfitError: For other options, a wrong count, or an in-place patch
+            without ``-f``.
+    """
+    positional: list[str] = []
+    force = False
+    for argument in args:
+        if argument.lower() == "-f":
+            force = True
+        elif argument.startswith("-"):
+            if not HPATCH_OPTION.match(argument):
+                raise UnfitError(f"unsupported x5n.exe option {argument}")
+        else:
+            positional.append(argument)
+    if len(positional) != 3:
+        raise UnfitError("x5n.exe takes exactly 'OLD DIFF NEW' after its options")
+    old, diff, new = positional
+    if PureWindowsPath(old) == PureWindowsPath(new) and not force:
+        raise UnfitError("x5n.exe patches a folder in place only with -f")
+    return old, diff, new
+
+
+def is_reimport(step: Step) -> bool:
+    """Return True for ``fgpack.exe -w -r SCRIPT ARCHIVE FOLDER``.
+
+    That ``fgpack.exe`` is QuickBMS: it writes the files of FOLDER back into
+    ARCHIVE, in place, as SCRIPT describes the archive.
+
+    Args:
+        step: One parsed command.
+
+    Returns:
+        True when the step is an ``fgpack.exe`` call with switches.
+    """
+    return step.tool == "fgpack.exe" and any(arg.startswith("-") for arg in step.args)
+
+
+def reimport_operands(args: Sequence[str]) -> tuple[str, str, str]:
+    """Return ``(script, archive, folder)`` for ``fgpack.exe -w -r``.
+
+    Args:
+        args: Arguments after ``fgpack.exe``.
+
+    Returns:
+        The BMS script, the archive written in place and the folder read.
+
+    Raises:
+        UnfitError: For other switches or a wrong operand count.
+    """
+    switches = sorted(arg.lower() for arg in args if arg.startswith("-"))
+    operands = [arg for arg in args if not arg.startswith("-")]
+    if switches != ["-r", "-w"] or len(operands) != 3:
+        raise UnfitError("fgpack.exe is only supported as '-w -r SCRIPT ARCHIVE DIR'")
+    return operands[0], operands[1], operands[2]
+
+
 def step_files(step: Step) -> StepFiles:
     """Validate a step and report the files it reads and writes.
 
@@ -1495,12 +1581,28 @@ def step_files(step: Step) -> StepFiles:
     Raises:
         UnfitError: When the tool is unknown or its arguments do not fit.
     """
-    if step.tool == "del":
+    if step.tool in {"del", "rd"}:
         return StepFiles((), ())
+    if step.tool == "copy":
+        return StepFiles(step.args[:-1], step.args[-1:])
+    if step.tool == "move":
+        return StepFiles(step.args[:1], step.args[1:])
+    if step.tool == "builder.exe":
+        if len(step.args) != 1 or step.args[0].startswith("-"):
+            raise UnfitError("builder.exe takes exactly 'TARGET'")
+        target = step.args[0]
+        return StepFiles((f"{target}.map", f"{target}.sml"), (target,))
     if step.tool == "fgpack.exe":
+        if is_reimport(step):
+            script, archive, folder = reimport_operands(step.args)
+            return StepFiles((script, archive), (archive,), (folder,))
         if len(step.args) != 2:
             raise UnfitError("fgpack.exe takes exactly 'INPUT OUTPUT'")
         return StepFiles((step.args[0],), (step.args[1],))
+    if step.tool == "x2.exe":
+        if len(step.args) != 2 or any(arg.startswith("-") for arg in step.args):
+            raise UnfitError("x2.exe takes exactly 'TARGET PATCH'")
+        return StepFiles(tuple(step.args), (step.args[0],))
     if step.tool == "x.exe":
         source, patch, output = xdelta_operands(step.args)
         return StepFiles((source, patch), (output,))
@@ -1512,6 +1614,10 @@ def step_files(step: Step) -> StepFiles:
     if step.tool == "x5.exe":
         old, diff, new = hpatch_operands(step.args)
         return StepFiles((old, diff), (new,))
+    if step.tool == "x5n.exe":
+        old, diff, new = hpatch_folder_operands(step.args)
+        in_place = PureWindowsPath(old) == PureWindowsPath(new)
+        return StepFiles((diff,), (), (old,), () if in_place else (new,))
     if step.tool == "x2n.exe":
         if len(step.args) != 3 or any(arg.startswith("-") for arg in step.args):
             raise UnfitError("x2n.exe takes exactly 'TARGET DATA MAP'")
@@ -1566,6 +1672,14 @@ def parse_step(text: str, origin: str) -> Step:
         except UnfitError as error:
             raise UnfitError(f"{origin}: {error}: {text}") from error
         return Step("del", targets)
+    if head.lower() == "move":
+        try:
+            operands = shell_operands("move", args)
+            for operand in operands:
+                check_script_path(operand)
+        except UnfitError as error:
+            raise UnfitError(f"{origin}: {error}: {text}") from error
+        return Step("move", operands)
     name = PureWindowsPath(head).name.lower()
     if name in POST_INSTALL_TOOLS | SYNC_TOOLS and is_placeholder_path(head):
         step = Step(name, args, head)
@@ -1578,6 +1692,104 @@ def parse_step(text: str, origin: str) -> Step:
                 raise UnfitError(f"{origin}: {error}: {text}") from error
         return step
     raise UnfitError(f"{origin}: unsupported post-install command: {text}")
+
+
+def has_wildcard(argument: str) -> bool:
+    """Return True when a script argument uses ``*`` or ``?``.
+
+    Args:
+        argument: A file argument from a script.
+
+    Returns:
+        True for wildcard patterns.
+    """
+    return any(char in WILDCARD_CHARS for char in argument)
+
+
+def shell_command_name(text: str) -> str:
+    """Return the lowercase command word of one ``cmd.exe`` command.
+
+    Args:
+        text: One command without ``&&``.
+
+    Returns:
+        The first word in lowercase; empty for an empty command.
+    """
+    words = split_cmd_words(text)
+    return words[0].lower() if words else ""
+
+
+def shell_operands(command: str, words: Sequence[str]) -> tuple[str, ...]:
+    """Normalise a shell command's arguments to the form :func:`step_files` reads.
+
+    ``copy /b A+B+*.x [OUT]`` becomes ``(A, B, *.x, OUT)``; without ``OUT``
+    the first source is the output, as ``copy`` appends the rest to it.
+
+    Args:
+        command: ``del``, ``rd``, ``copy`` or ``move``.
+        words: The arguments after the command word.
+
+    Returns:
+        The operands; for ``copy`` and ``move`` the last one is the output.
+
+    Raises:
+        UnfitError: For unknown switches, wrong operand counts or wildcards
+            where the command needs one exact file.
+    """
+    operands = [word for word in words if not word.startswith("/")]
+    switches = {word.lower() for word in words if word.startswith("/")}
+    unknown = switches - SHELL_FLAGS[command]
+    if unknown:
+        raise UnfitError(f"unsupported {command} option {sorted(unknown)[0]}")
+    if not operands:
+        raise UnfitError(f"{command} needs a file")
+    if command == "copy":
+        if len(operands) > 2:
+            raise UnfitError("copy takes 'SOURCE[+SOURCE...] [TARGET]'")
+        sources = [part for part in operands[0].split("+") if part]
+        target = operands[1] if len(operands) == 2 else sources[0]
+        if len(sources) + len(operands) < 3:
+            raise UnfitError("copy needs two sources or a target")
+        operands = [*sources, target]
+    elif command == "move" and len(operands) != 2:
+        raise UnfitError("move takes exactly 'SOURCE TARGET'")
+    exact = operands if command == "rd" else operands[-1:]
+    if command != "del" and any(has_wildcard(operand) for operand in exact):
+        raise UnfitError(f"wildcards are not supported here: {' '.join(words)}")
+    for operand in operands:
+        if any(has_wildcard(part) for part in PureWindowsPath(operand).parts[:-1]):
+            raise UnfitError(f"wildcards in folder names are not supported: {operand}")
+    return tuple(operands)
+
+
+def parse_shell_step(text: str, origin: str) -> Step:
+    """Parse ``del``, ``rd``, ``copy /b`` or ``move`` from an install script.
+
+    Unlike :func:`parse_step`, wildcards are allowed in the files ``del``
+    removes and ``copy`` reads: the install script runs these in a working
+    folder it names, so a pattern cannot reach anything else.
+
+    Args:
+        text: One command without ``&&``.
+        origin: Label for messages.
+
+    Returns:
+        The parsed step with normalised operands.
+
+    Raises:
+        UnfitError: For other commands, unknown switches or unsafe paths.
+    """
+    words = split_cmd_words(text)
+    command = words[0].lower() if words else ""
+    if command not in SHELL_COMMANDS:
+        raise UnfitError(f"{origin}: unsupported command: {text}")
+    try:
+        operands = shell_operands(command, words[1:])
+        for operand in operands:
+            check_script_path(operand)
+    except UnfitError as error:
+        raise UnfitError(f"{origin}: {error}: {text}") from error
+    return Step(command, operands)
 
 
 def is_control_line(line: str) -> bool:
@@ -1774,6 +1986,43 @@ def resolve_case_insensitive(base: Path, relative: str) -> Path:
     return current
 
 
+def matching_files(base: Path, pattern: str) -> list[Path]:
+    """List the files a script argument names, expanding ``*`` and ``?``.
+
+    Names match without regard to case, as on Windows; wildcards are only
+    expanded in the last component.
+
+    Args:
+        base: Folder the argument is relative to.
+        pattern: Windows-style relative path, possibly with wildcards.
+
+    Returns:
+        Existing files, sorted by name; empty when nothing matches.
+
+    Raises:
+        UnfitError: For absolute paths, ``..`` or wildcards in folder names.
+    """
+    pure = PureWindowsPath(pattern)
+    if not has_wildcard(pure.name):
+        path = resolve_case_insensitive(base, pattern)
+        return [path] if path.is_file() else []
+    if any(has_wildcard(part) for part in pure.parts[:-1]):
+        raise UnfitError(f"wildcards in folder names are not supported: {pattern}")
+    parent = str(pure.parent)
+    folder = base if parent == "." else resolve_case_insensitive(base, parent)
+    if not folder.is_dir():
+        return []
+    lowered = pure.name.lower()
+    return sorted(
+        (
+            entry
+            for entry in folder.iterdir()
+            if entry.is_file() and fnmatch.fnmatchcase(entry.name.lower(), lowered)
+        ),
+        key=lambda entry: entry.name.lower(),
+    )
+
+
 def find_post_install_scripts(root: Path) -> tuple[Path, list[Path]] | None:
     """Locate the ``work`` folder holding ``build*.bat`` scripts.
 
@@ -1871,6 +2120,18 @@ def chain_probes(chain: Chain) -> list[str]:
             PureWindowsPath(name).as_posix().lower() for name in files.outputs
         )
     return probes
+
+
+def chain_folder_probes(chain: Chain) -> list[str]:
+    """Return the folders a chain reads (``fgpack.exe -w -r`` reads one).
+
+    Args:
+        chain: The chain to inspect.
+
+    Returns:
+        The folder paths as written in the script.
+    """
+    return [folder for step in chain.steps for folder in step_files(step).folders]
 
 
 def chain_folders(index: FileIndex, chain: Chain) -> set[str]:
@@ -2007,6 +2268,35 @@ def raw_copy(source: Path, target: Path, options: Mapping[str, int]) -> None:
             remaining -= len(chunk)
 
 
+def clone_file(source: Path, target: Path) -> None:
+    """Copy a file, sharing its blocks where the filesystem can (btrfs, XFS).
+
+    ``copy_file_range`` clones on such filesystems, so a multi-gigabyte copy
+    is instant; elsewhere it copies in the kernel, or Python copies.
+
+    Args:
+        source: File to copy.
+        target: New file; replaced if it exists.
+    """
+    remaining = source.stat().st_size
+    with source.open("rb") as reader, target.open("wb") as writer:
+        copy_range = getattr(os, "copy_file_range", None)
+        if copy_range is not None:
+            try:
+                while remaining > 0:
+                    copied = copy_range(reader.fileno(), writer.fileno(), remaining)
+                    if copied == 0:
+                        break
+                    remaining -= copied
+            except OSError as error:
+                LOGGER.debug("cannot clone %s (%s); copying it", source, error)
+        if remaining > 0:
+            writer.seek(0)
+            writer.truncate()
+            reader.seek(0)
+            shutil.copyfileobj(reader, writer, CHUNK_SIZE)
+
+
 def run_tool(command: Sequence[str], cwd: Path, *, wine: bool) -> None:
     """Run one helper program and raise with its output when it fails.
 
@@ -2068,12 +2358,26 @@ class ChainRunner:
             relative = strip_placeholder(argument)
         else:
             base, relative = self._cwd, argument
-        resolved = resolve_case_insensitive(base, relative)
+        return self.contained(resolve_case_insensitive(base, relative), argument)
+
+    def contained(self, path: Path, argument: str) -> Path:
+        """Make sure a resolved path stays inside the game, links included.
+
+        Args:
+            path: A resolved script path.
+            argument: The argument it came from, for the message.
+
+        Returns:
+            ``path`` unchanged.
+
+        Raises:
+            UnfitError: When the path would leave the destination.
+        """
         root = self._context.root.resolve()
-        absolute = resolved.resolve()
+        absolute = path.resolve()
         if absolute != root and root not in absolute.parents:
             raise UnfitError(f"post-install path leaves the destination: {argument}")
-        return resolved
+        return path
 
     def windows(self, path: Path) -> str:
         """Spell a path inside the destination for a program running under Wine.
@@ -2116,15 +2420,21 @@ class ChainRunner:
         """
         if step.tool == "del":
             self.delete(step.args)
+        elif step.tool == "rd":
+            self.remove_folders(step.args)
+        elif step.tool == "copy":
+            self.concatenate(step.args)
+        elif step.tool == "move":
+            self.move(*step.args)
         elif step.tool == "raw.exe":
             positional, options = raw_options(step.args)
             raw_copy(self.path(positional[0]), self.path(positional[1]), options)
-        elif step.tool == "fgpack.exe":
+        elif step.tool == "fgpack.exe" and not is_reimport(step):
             source, target = (self.path(arg) for arg in step.args)
             run_tool(
                 [
                     str(self._context.wine),
-                    self.windows(self.path(step.exe)),
+                    self.windows(self.program(step)),
                     self.windows(source),
                     self.windows(target),
                 ],
@@ -2140,37 +2450,86 @@ class ChainRunner:
         else:
             raise UnfitError(f"unsupported post-install tool {step.tool}")
 
-    def installer_tool(self, step: Step) -> None:
-        """Run a helper unpacked from ``setup.exe`` under Wine.
+    def program(self, step: Step) -> Path:
+        r"""Find the Windows program a step runs.
 
-        ``x5.exe`` (hpatchz) refuses to overwrite its output, so a file left by
-        an interrupted run is moved to the trash first.
+        ``fitgirl2-path\work\TOOL`` in a script names the pack's ``work``
+        folder. A ``{tmp}\...`` program of the install script comes from
+        ``setup.exe`` when the installer carries it, else from that ``work``
+        folder, which a volume unpacks into ``{tmp}``.
 
         Args:
-            step: An ``x5.exe`` or ``x2n.exe`` step.
+            step: A step that runs a program.
+
+        Returns:
+            The program below the destination.
+
+        Raises:
+            UnfitError: When the program is in neither place.
+        """
+        if is_placeholder_path(step.exe):
+            return self.path(step.exe)
+        name = step.exe or step.tool
+        bases = [self._context.installer_tools, self._context.scripts_root]
+        for base in (folder for folder in bases if folder is not None):
+            candidate = resolve_case_insensitive(base, name)
+            if candidate.is_file():
+                return candidate
+        raise UnfitError(f"{name} is neither in setup.exe nor in the pack's files")
+
+    def installer_tool(self, step: Step) -> None:
+        """Run a helper program under Wine.
+
+        ``x5.exe`` (hpatchz) refuses to overwrite its output, and a
+        ``builder.exe`` output left by an interrupted run is incomplete, so
+        such a file is moved to the trash first. Tools that change a file in
+        place work on a copy that replaces the file only on success.
+
+        Args:
+            step: An ``x5.exe``, ``x5n.exe``, ``x2n.exe``, ``x2.exe``,
+                ``builder.exe`` or ``fgpack.exe -w -r`` step.
 
         Raises:
             UnfitError: When the tool is missing, fails or writes nothing.
         """
-        tools = self._context.installer_tools
-        if tools is None:
-            raise UnfitError(f"{step.tool} was not unpacked from setup.exe")
         files = step_files(step)
-        if step.tool == "x5.exe":
+        if step.tool in FRESH_OUTPUT_TOOLS:
             self.delete(files.outputs)
+        self.remove_folders(files.new_folders)
+        in_place = step.tool in IN_PLACE_TOOLS or is_reimport(step)
+        target = self.path(files.outputs[0]) if in_place else None
+        work = target.with_name(f"{target.name}.unfit-work") if target else None
         options = [arg for arg in step.args if arg.startswith("-")]
-        operands = [
-            self.windows(self.path(arg)) for arg in step.args if not arg.startswith("-")
-        ]
-        program = self.windows(resolve_case_insensitive(tools, step.tool))
-        run_tool(
-            [str(self._context.wine), program, *options, *operands],
-            self._cwd,
-            wine=True,
-        )
+        operands: list[str] = []
+        for arg in step.args:
+            if arg.startswith("-"):
+                continue
+            path = self.path(arg)
+            operands.append(self.windows(work if work and path == target else path))
+        if target is not None and work is not None:
+            clone_file(target, work)
+        try:
+            run_tool(
+                [
+                    str(self._context.wine),
+                    self.windows(self.program(step)),
+                    *options,
+                    *operands,
+                ],
+                self._cwd,
+                wine=True,
+            )
+            if target is not None and work is not None:
+                work.replace(target)
+        finally:
+            if work is not None:
+                work.unlink(missing_ok=True)
         for output in files.outputs:
             if not self.path(output).is_file():
                 raise UnfitError(f"{step.tool} did not write {output}")
+        for folder in files.new_folders:
+            if not self.path(folder).is_dir():
+                raise UnfitError(f"{step.tool} did not write {folder}")
 
     def xdelta(self, step: Step) -> None:
         """Apply an xdelta3 patch with the native ``xdelta3``.
@@ -2193,18 +2552,111 @@ class ChainRunner:
         them so the scripts stay available for ``--finish``.
 
         Args:
-            targets: Files to delete, as written in the script.
+            targets: Files to delete, as written in the script; install-script
+                commands may use wildcards.
+        """
+        for target in targets:
+            for path in self.matches(target):
+                self.park(path)
+
+    def remove_folders(self, targets: Sequence[str]) -> None:
+        """Move folders aside like :meth:`delete`, for ``rd /s /q``.
+
+        Args:
+            targets: Folders to remove, as written in the script.
         """
         for target in targets:
             path = self.path(target)
-            if not path.is_file():
-                continue
-            self._trash.mkdir(parents=True, exist_ok=True)
-            self._deleted += 1
-            parked = self._trash / f"{self._deleted}-{path.name}"
-            while parked.exists():
-                parked = parked.with_name(f"0{parked.name}")
-            path.replace(parked)
+            if path.is_dir():
+                self.park(path)
+
+    def concatenate(self, operands: Sequence[str]) -> None:
+        """Do what ``copy /b A+B+... OUT`` does: join the sources into OUT.
+
+        The result is written beside OUT and renamed over it, so a failure
+        leaves OUT as it was. A wildcard never picks OUT itself.
+
+        Args:
+            operands: Sources (wildcards allowed), then the output.
+
+        Raises:
+            UnfitError: When a source matches no file.
+        """
+        *sources, target = operands
+        output = self.path(target)
+        files: list[Path] = []
+        for source in sources:
+            if source == target:
+                found = [output] if output.is_file() else []
+            else:
+                found = [path for path in self.matches(source) if path != output]
+            if not found:
+                raise UnfitError(f"copy: no file matches {source}")
+            files += found
+        partial = output.with_name(f"{output.name}.unfit-partial")
+        with partial.open("wb") as writer:
+            for path in files:
+                with path.open("rb") as reader:
+                    shutil.copyfileobj(reader, writer, CHUNK_SIZE)
+        partial.replace(output)
+
+    def move(self, source: str, target: str) -> None:
+        """Do what ``move /y SOURCE TARGET`` does: rename, replacing TARGET.
+
+        A wildcard source moves every match into the folder TARGET; when
+        nothing matches there is nothing to move.
+
+        Args:
+            source: File to move; a wildcard may end it.
+            target: New name, or a folder to move it into.
+
+        Raises:
+            UnfitError: When the source is missing, or TARGET is not a folder
+                for a wildcard source.
+        """
+        destination = self.path(target)
+        if has_wildcard(source):
+            found = self.matches(source)
+            if found and not destination.is_dir():
+                raise UnfitError(f"move: {target} is not a folder for {source}")
+            for path in found:
+                path.replace(destination / path.name)
+            return
+        origin = self.path(source)
+        if not origin.is_file():
+            raise UnfitError(f"move: {source} is missing")
+        if destination.is_dir():
+            destination = destination / origin.name
+        origin.replace(destination)
+
+    def matches(self, pattern: str) -> list[Path]:
+        """Resolve a script argument to the files it names, inside the game.
+
+        Args:
+            pattern: A file argument, possibly with wildcards.
+
+        Returns:
+            The existing files it names.
+        """
+        if not has_wildcard(pattern):
+            path = self.path(pattern)
+            return [path] if path.is_file() else []
+        return [
+            self.contained(path, pattern) for path in matching_files(self._cwd, pattern)
+        ]
+
+    def park(self, path: Path) -> None:
+        """Move a file or folder into this chain's trash folder.
+
+        Args:
+            path: What to delete once the chain succeeds.
+        """
+        self._trash.mkdir(parents=True, exist_ok=True)
+        self._deleted += 1
+        parked = self._trash / f"{self._deleted}-{path.name}"
+        while parked.exists():
+            parked = parked.with_name(f"0{parked.name}")
+        path.replace(parked)
 
 
 @dataclasses.dataclass
@@ -2356,15 +2808,25 @@ def print_tally(tally: PostInstallTally) -> None:
 
 
 def run_post_install(
-    dest: Path, wine: Path, *, setup: Path | None = None, workers: int | None = None
+    dest: Path,
+    wine: Path,
+    *,
+    setup: Path | None = None,
+    workers: int | None = None,
+    extractor: Callable[[], Path] | None = None,
 ) -> int:
-    """Replay the pack's ``build*.bat`` scripts, then the commands in ``setup.exe``.
+    """Replay the pack's ``build*.bat`` scripts and the commands in ``setup.exe``.
+
+    Scripts the install script starts itself run at that point, in the
+    folder it names; the others run first, in the folder their inputs are in.
 
     Args:
         dest: Unpacked folder.
         wine: Wine binary for helpers that only exist as Windows programs.
         setup: The pack's installer; None skips its commands.
         workers: Parallel chains for run lists; half the CPU threads by default.
+        extractor: Returns ``fitgirl-extractor.exe`` for archives the install
+            script unpacks from the game folder.
 
     Returns:
         0 when there was nothing to do or everything ran, 1 on failure.
@@ -2373,88 +2835,195 @@ def run_post_install(
         UnfitError: When a tool the replay needs (``xdelta3``, ``innoextract``)
             is not installed.
     """
-    code = replay_build_scripts(dest, wine, workers=workers)
-    if code == 0 and setup is not None:
-        code = replay_installer_commands(dest, wine, setup)
-    return code
+    try:
+        scripts = load_build_scripts(dest)
+        actions = read_installer_commands(setup) if setup is not None else None
+    except UnfitError as error:
+        LOGGER.error("post-install: not replayed, %s", error)
+        return 1
+    parallel = workers or max(1, (os.cpu_count() or 2) // 2)
+    named = {
+        action.script.lower()
+        for action in actions or ()
+        if isinstance(action, BuildScriptRun)
+    }
+    if scripts is not None:
+        scripts.require_xdelta(dest)
+        code = replay_build_scripts(dest, wine, scripts, skip=named, workers=parallel)
+        if code != 0:
+            return code
+    if setup is None or not actions:
+        return 0
+    replay = InstallerReplay(setup, scripts, extractor, parallel)
+    return replay_installer_commands(dest, wine, replay, actions)
 
 
-def replay_build_scripts(dest: Path, wine: Path, *, workers: int | None = None) -> int:
-    """Replay FitGirl's ``build*.bat`` post-install scripts, if the pack has any.
+@dataclasses.dataclass(frozen=True)
+class BuildScripts:
+    """The pack's ``build*.bat`` scripts, parsed, by file name."""
 
-    Every script is parsed before anything runs, so an unsupported command
-    leaves the destination untouched.
+    scripts_root: Path
+    batches: dict[str, list[Batch]]
+    xdelta: str | None
+
+    def find(self, name: str) -> list[Batch] | None:
+        """Return a script's batches, matching its name without regard to case.
+
+        Args:
+            name: Script file name, e.g. ``build01.bat``.
+
+        Returns:
+            The batches, or None when the pack has no such script.
+        """
+        lowered = name.lower()
+        for script, batches in self.batches.items():
+            if script.lower() == lowered:
+                return batches
+        return None
+
+    def require_xdelta(self, dest: Path) -> None:
+        """Fail early when the scripts apply xdelta patches and it is missing.
+
+        Args:
+            dest: Unpacked folder, for the command to run afterwards.
+
+        Raises:
+            UnfitError: When ``xdelta3`` is needed but not installed.
+        """
+        needs_xdelta = any(
+            step.tool == "x.exe"
+            for batches in self.batches.values()
+            for batch in batches
+            for chain in batch.chains
+            for step in chain.steps
+        )
+        if self.xdelta is None and needs_xdelta:
+            rerun = shlex.join(["unfit", "--finish", str(dest)])
+            raise UnfitError(
+                "xdelta3 is missing; this pack's post-install scripts apply xdelta "
+                f"patches. Install xdelta3, then run: {rerun}"
+            )
+
+    def context(self, dest: Path, wine: Path, windows_root: str) -> PostInstallContext:
+        """Build the context chains of these scripts run in.
+
+        Args:
+            dest: Unpacked folder.
+            wine: Wine binary.
+            windows_root: How Windows programs see ``dest``.
+
+        Returns:
+            The context.
+        """
+        return PostInstallContext(
+            root=dest,
+            scripts_root=self.scripts_root,
+            wine=wine,
+            xdelta=Path(self.xdelta or "xdelta3"),
+            windows_root=windows_root,
+        )
+
+
+def load_build_scripts(dest: Path) -> BuildScripts | None:
+    """Find and parse every ``build*.bat`` before anything runs.
+
+    Args:
+        dest: Unpacked folder.
+
+    Returns:
+        The parsed scripts, or None when the pack has none.
+
+    Raises:
+        UnfitError: When a script holds a command unfit does not replay.
+    """
+    found = find_post_install_scripts(dest)
+    if found is None:
+        return None
+    scripts_root, scripts = found
+    markers = wait_markers(scripts)
+    batches = {
+        script.name: parse_post_install_script(script, scripts_root, markers)
+        for script in scripts
+    }
+    return BuildScripts(scripts_root, batches, shutil.which("xdelta3"))
+
+
+def replay_build_scripts(
+    dest: Path,
+    wine: Path,
+    scripts: BuildScripts,
+    *,
+    skip: Iterable[str] = (),
+    workers: int = 1,
+) -> int:
+    """Replay the ``build*.bat`` scripts the install script does not start.
+
+    Each chain runs in the one folder that holds every input it reads.
 
     Args:
         dest: Unpacked folder.
         wine: Wine binary for helpers that only exist as Windows programs.
-        workers: Parallel chains for run lists; half the CPU threads by default.
+        scripts: The parsed scripts.
+        skip: Lowercase names of scripts the install script runs itself.
+        workers: Parallel chains for run lists.
 
     Returns:
         0 when there was nothing to do or everything ran, 1 on failure.
-
-    Raises:
-        UnfitError: When the scripts need ``xdelta3`` and it is not installed.
     """
+    skipped = set(skip)
+    pending = {
+        name: batches
+        for name, batches in scripts.batches.items()
+        if name.lower() not in skipped
+    }
+    if not pending:
+        return 0
+    folder = scripts.scripts_root.relative_to(dest)
+    print(f"post-install: replaying {', '.join(pending)} from {folder}")
     try:
-        found = find_post_install_scripts(dest)
-        if found is None:
-            return 0
-        scripts_root, scripts = found
-        markers = wait_markers(scripts)
-        parsed = [
-            (script, parse_post_install_script(script, scripts_root, markers))
-            for script in scripts
-        ]
+        context = scripts.context(dest, wine, windows_path(wine, dest))
     except UnfitError as error:
         LOGGER.error("post-install: not replayed, %s", error)
         return 1
-
-    xdelta = shutil.which("xdelta3")
-    needs_xdelta = any(
-        step.tool == "x.exe"
-        for _, batches in parsed
-        for batch in batches
-        for chain in batch.chains
-        for step in chain.steps
-    )
-    if xdelta is None and needs_xdelta:
-        rerun = shlex.join(["unfit", "--finish", str(dest)])
-        raise UnfitError(
-            "xdelta3 is missing; this pack's post-install scripts apply xdelta "
-            f"patches. Install xdelta3, then run: {rerun}"
-        )
-    names = ", ".join(script.name for script in scripts)
-    print(f"post-install: replaying {names} from {scripts_root.relative_to(dest)}")
-    try:
-        windows_root = windows_path(wine, dest)
-    except UnfitError as error:
-        LOGGER.error("post-install: not replayed, %s", error)
-        return 1
-    context = PostInstallContext(
-        root=dest,
-        scripts_root=scripts_root,
-        wine=wine,
-        xdelta=Path(xdelta or "xdelta3"),
-        windows_root=windows_root,
-    )
     tally = PostInstallTally()
     index = FileIndex(dest)
     try:
-        for _, batches in parsed:
+        for batches in pending.values():
             for batch in batches:
-                index = run_batch(
-                    context,
-                    batch,
-                    index,
-                    tally,
-                    workers or max(1, (os.cpu_count() or 2) // 2),
-                )
+                index = run_batch(context, batch, index, tally, workers)
     except UnfitError as error:
         LOGGER.error("post-install: failed at %s", error)
         return 1
     print_tally(tally)
     return 0
+
+
+def plan_in_folder(
+    workdir: Path, batch: Batch, tally: PostInstallTally
+) -> list[PlannedChain]:
+    """Plan a batch whose working folder the install script names.
+
+    Args:
+        workdir: The folder the script runs in.
+        batch: The batch to plan.
+        tally: Counts chains with nothing left to do.
+
+    Returns:
+        The chains whose inputs are in ``workdir``; a delete-only chain runs
+        when something it names is there.
+    """
+    planned: list[PlannedChain] = []
+    for number, chain in enumerate(batch.chains):
+        probes = chain_probes(chain)
+        if probes:
+            ready = probes_exist(workdir, chain)
+        else:
+            ready = has_delete_targets(workdir, chain)
+        if ready:
+            planned.append(PlannedChain(number, chain, workdir))
+        else:
+            tally.skipped += 1
+    return planned
 
 
 # --- commands in the install script ------------------------------------------
@@ -2481,8 +3050,19 @@ IFPS_CONSTANT = 0x01
 IFPS_TMP_LITERAL = re.compile(rb"\{tmp\}\\", re.IGNORECASE)
 MAX_LITERAL_SIZE = 1 << 16
 CONTROL_BYTES = re.compile(rb"[\x00-\x08\x0b\x0c\x0e-\x1f]")
-INSTALLER_EXEC = re.compile(r"^\{tmp\}\\([^\\]+\.exe)$", re.IGNORECASE)
+INSTALLER_EXEC = re.compile(r"^\{tmp\}\\((?:[^\\{}]+\\)*[^\\{}]+\.exe)$", re.IGNORECASE)
 INSTALLER_WORKDIR = re.compile(r"^\{app\}(?:\\(.*?))?\\?$", re.IGNORECASE)
+INSTALLER_GAME_FILE = re.compile(r"^\{app\}\\(.*[^\\])$", re.IGNORECASE)
+UNARC_LITERALS = ("{tmp}\\arc.ini", "{tmp}\\unarc.dll")
+FOLLOW_UP_COMMANDS = frozenset({"del", "rd", "move"})
+INNOEXTRACT_ENTRY = re.compile(r'^ - "(app|tmp)/(.+?)"', re.MULTILINE)
+INSTALLER_BUILD_SCRIPT = re.compile(r"^\{tmp\}\\work\\(build\d*\.bat)$", re.IGNORECASE)
+INSTALLER_VOLUME = re.compile(r"^\{src\}\\([^\\{}]+\.bin)$", re.IGNORECASE)
+INSTALLER_BATCH = re.compile(r"^\{tmp\}\\([^\\{}]+\.(?:bat|cmd))$", re.IGNORECASE)
+INSTALLER_TMP = "{tmp}\\"
+BATCH_CALL = "/c call"
+BATCH_NOISE = re.compile(r"^(?:@?echo\s+off|rem(?:\s.*)?|::.*)$", re.IGNORECASE)
+ARCHIVE_SCRATCH_DIR = ".unfit-unpack"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -2492,6 +3072,90 @@ class InstallerCommand:
     origin: str
     workdir: str
     chain: Chain
+
+
+@dataclasses.dataclass(frozen=True)
+class ArchiveUnpack:
+    """An archive the install script unpacks from the game folder with unarc.dll.
+
+    Some packs unpack a volume, rebuild an archive from it (e.g. with
+    ``x5.exe``) and unpack that archive into a subfolder.
+    """
+
+    origin: str
+    archive: str
+    target: str
+
+
+@dataclasses.dataclass(frozen=True)
+class BuildScriptRun:
+    r"""A ``{tmp}\work\build*.bat`` the install script starts in a folder it names."""
+
+    origin: str
+    workdir: str
+    script: str
+
+
+@dataclasses.dataclass(frozen=True)
+class VolumeUnpack:
+    """A pack volume the install script unpacks into a folder of the game.
+
+    The extractor already unpacked every volume; the unpack only marks where
+    the commands after it belong.
+    """
+
+    origin: str
+    volume: str
+    target: str
+
+
+@dataclasses.dataclass(frozen=True)
+class TempVolumeUnpack:
+    r"""A pack volume the install script unpacks into ``{tmp}``.
+
+    ``base`` is the folder inside the volume that becomes ``{tmp}``; the
+    extractor unpacked the whole volume into the game folder, so
+    ``{tmp}\NAME`` is ``BASE\NAME`` there.
+    """
+
+    origin: str
+    volume: str
+    base: str
+
+
+@dataclasses.dataclass(frozen=True)
+class BatchCall:
+    r"""``cmd /C call {tmp}\NAME.bat`` in a folder of the game."""
+
+    origin: str
+    workdir: str
+    script: str
+
+
+# Volume unpacks only mark where commands belong; they are not commands.
+VOLUME_MARKERS = (VolumeUnpack, TempVolumeUnpack)
+
+
+def count_commands(actions: Sequence[InstallerAction]) -> int:
+    """Count the actions that are commands, not volume markers.
+
+    Args:
+        actions: Actions of an install script.
+
+    Returns:
+        How many of them do something themselves.
+    """
+    return sum(not isinstance(action, VOLUME_MARKERS) for action in actions)
+
+
+InstallerAction = (
+    InstallerCommand
+    | ArchiveUnpack
+    | BuildScriptRun
+    | VolumeUnpack
+    | TempVolumeUnpack
+    | BatchCall
+)
 
 
 def decode_lzma1(payload: bytes) -> bytes:
@@ -2633,7 +3297,9 @@ def parse_installer_command(
         UnfitError: When the literals do not have the expected shape, or the
             arguments use anything but the tool and ``del``.
     """
-    tool = PureWindowsPath(literals[index]).name.lower()
+    match = INSTALLER_EXEC.match(literals[index])
+    exe = match.group(1) if match else literals[index]
+    tool = PureWindowsPath(exe).name.lower()
     window = literals[index - 2 : index + 3]
     if index < 2 or len(window) != 5 or window[4].lower() != "{cmd}":
         raise UnfitError(f"{origin}: {tool} is not run in the expected way")
@@ -2648,57 +3314,335 @@ def parse_installer_command(
         if "{" in window[3]:
             raise UnfitError("Inno Setup constants in arguments are not supported")
         parts = split_and_chain(text)
-        step = Step(tool, tuple(split_cmd_words(parts[0])[1:]))
+        step = Step(tool, tuple(split_cmd_words(parts[0])[1:]), exe)
         files = step_files(step)
-        for operand in (*files.inputs, *files.outputs):
+        for operand in (*files.inputs, *files.outputs, *files.new_folders):
             check_script_path(operand)
+        for read_folder in files.folders:
+            if PureWindowsPath(read_folder).parts:
+                check_script_path(read_folder)
     except UnfitError as error:
         raise UnfitError(f"{origin}: {error}: {text}") from error
-    rest = [parse_step(part, origin) for part in parts[1:]]
-    if any(item.tool != "del" for item in rest):
-        raise UnfitError(f"{origin}: only del may follow {tool}: {text}")
-    steps = (step, *(item for item in rest if item.args))
+    if any(shell_command_name(part) not in FOLLOW_UP_COMMANDS for part in parts[1:]):
+        raise UnfitError(f"{origin}: only del, rd or move may follow {tool}: {text}")
+    rest = [parse_shell_step(part, origin) for part in parts[1:]]
+    return InstallerCommand(origin, workdir, Chain(origin, (step, *rest)))
+
+
+def parse_shell_command(
+    literals: Sequence[str], index: int, origin: str
+) -> InstallerCommand | None:
+    r"""Turn ``{app}\FOLDER\``, ``/C ``, ``COMMANDS``, ``{cmd}`` into a chain.
+
+    Args:
+        literals: All literals of the script.
+        index: Position of the ``/C `` literal.
+        origin: Label for messages.
+
+    Returns:
+        The command, or None when it uses a command unfit does not replay.
+
+    Raises:
+        UnfitError: When a supported command has unsafe paths or switches.
+    """
+    folder = INSTALLER_WORKDIR.match(literals[index - 1])
+    text = literals[index + 1].strip()
+    if folder is None:
+        return None
+    parts = split_and_chain(text)
+    if "{" in text or any(
+        shell_command_name(part) not in SHELL_COMMANDS for part in parts
+    ):
+        return None
+    workdir = folder.group(1) or ""
+    if workdir:
+        try:
+            check_script_path(workdir)
+        except UnfitError as error:
+            raise UnfitError(f"{origin}: {error}: {text}") from error
+    steps = tuple(parse_shell_step(part, origin) for part in parts)
     return InstallerCommand(origin, workdir, Chain(origin, steps))
+
+
+def parse_archive_unpack(
+    literals: Sequence[str], index: int, origin: str
+) -> ArchiveUnpack | None:
+    r"""Read an unarc.dll call that unpacks an archive from the game folder.
+
+    The script passes ``{tmp}\arc.ini``, ``{tmp}\unarc.dll``, the target
+    folder and the archive, in that order. Volumes come from ``{src}`` and
+    are unpacked by the extractor, so only ``{app}`` archives are returned.
+
+    Args:
+        literals: All literals of the script.
+        index: Position of the ``{tmp}\arc.ini`` literal.
+        origin: Label for messages.
+
+    Returns:
+        The archive and its target folder, or None for any other call.
+
+    Raises:
+        UnfitError: When either path leaves the game folder.
+    """
+    window = [literal.lower() for literal in literals[index : index + 2]]
+    if tuple(window) != UNARC_LITERALS or index + 3 >= len(literals):
+        return None
+    folder = INSTALLER_WORKDIR.match(literals[index + 2])
+    archive = INSTALLER_GAME_FILE.match(literals[index + 3])
+    if folder is None or archive is None:
+        return None
+    target = folder.group(1) or ""
+    try:
+        check_script_path(archive.group(1))
+        if target:
+            check_script_path(target)
+    except UnfitError as error:
+        raise UnfitError(f"{origin}: unpacks {literals[index + 3]}: {error}") from error
+    return ArchiveUnpack(origin, archive.group(1), target)
+
+
+def parse_build_script_run(
+    literals: Sequence[str], index: int, origin: str
+) -> BuildScriptRun | None:
+    r"""Read ``{app}\FOLDER\``, ``{tmp}\work\buildNN.bat``: a script run in FOLDER.
+
+    Args:
+        literals: All literals of the script.
+        index: Position to test.
+        origin: Label for messages.
+
+    Returns:
+        The script and its folder, or None for any other literal.
+
+    Raises:
+        UnfitError: When the folder leaves the game folder.
+    """
+    match = INSTALLER_BUILD_SCRIPT.match(literals[index])
+    folder = INSTALLER_WORKDIR.match(literals[index - 1]) if index > 0 else None
+    if match is None or folder is None:
+        return None
+    workdir = folder.group(1) or ""
+    if workdir:
+        try:
+            check_script_path(workdir)
+        except UnfitError as error:
+            message = f"{origin}: runs {match.group(1)} in {workdir}: {error}"
+            raise UnfitError(message) from error
+    return BuildScriptRun(origin, workdir, match.group(1))
+
+
+def parse_volume_unpack(
+    literals: Sequence[str], index: int, origin: str
+) -> VolumeUnpack | TempVolumeUnpack | None:
+    r"""Read an unarc.dll call that unpacks a pack volume.
+
+    ``{tmp}\arc.ini``, ``{tmp}\unarc.dll``, then either the game folder and
+    ``{src}\VOLUME.bin``, or a base folder inside the volume, ``{tmp}\`` and
+    ``{src}\VOLUME.bin``.
+
+    Args:
+        literals: All literals of the script.
+        index: Position of the ``{tmp}\arc.ini`` literal.
+        origin: Label for messages.
+
+    Returns:
+        The volume and where it goes, or None for any other call.
+
+    Raises:
+        UnfitError: When a folder leaves the game folder.
+    """
+    window = [literal.lower() for literal in literals[index : index + 2]]
+    if tuple(window) != UNARC_LITERALS:
+        return None
+    first, second, third = [*literals[index + 2 : index + 5], "", "", ""][:3]
+    folder = INSTALLER_WORKDIR.match(first)
+    volume = INSTALLER_VOLUME.match(second)
+    if folder is not None and volume is not None:
+        target = folder.group(1) or ""
+        if target:
+            check_installer_folder(target, origin)
+        return VolumeUnpack(origin, volume.group(1), target)
+    if first.lower() == INSTALLER_TMP and volume is not None:
+        return TempVolumeUnpack(origin, volume.group(1), "")
+    volume = INSTALLER_VOLUME.match(third)
+    if second.lower() != INSTALLER_TMP or volume is None or "{" in first:
+        return None
+    check_installer_folder(first, origin)
+    return TempVolumeUnpack(origin, volume.group(1), first)
+
+
+def check_installer_folder(folder: str, origin: str) -> None:
+    """Reject a folder of the install script that leaves the game folder.
+
+    Args:
+        folder: The folder as written in the script.
+        origin: Label for messages.
+
+    Raises:
+        UnfitError: For absolute paths and ``..``.
+    """
+    try:
+        check_script_path(folder)
+    except UnfitError as error:
+        raise UnfitError(f"{origin}: {error}") from error
+
+
+def parse_batch_call(
+    literals: Sequence[str], index: int, origin: str
+) -> BatchCall | None:
+    r"""Read ``{app}\FOLDER\``, ``/C call ``, ``{tmp}\NAME.bat``, ``{cmd}``.
+
+    Args:
+        literals: All literals of the script.
+        index: Position to test.
+        origin: Label for messages.
+
+    Returns:
+        The call, or None for any other literal.
+
+    Raises:
+        UnfitError: When the folder leaves the game folder.
+    """
+    if (
+        literals[index].strip().lower() != BATCH_CALL
+        or not 0 < index < len(literals) - 2
+    ):
+        return None
+    folder = INSTALLER_WORKDIR.match(literals[index - 1])
+    script = INSTALLER_BATCH.match(literals[index + 1])
+    if folder is None or script is None or literals[index + 2].lower() != "{cmd}":
+        return None
+    workdir = folder.group(1) or ""
+    if workdir:
+        check_installer_folder(workdir, origin)
+    return BatchCall(origin, workdir, script.group(1))
+
+
+def is_shell_command(literals: Sequence[str], index: int) -> bool:
+    r"""Return True when ``literals[index]`` starts a plain ``cmd /C`` command.
+
+    Args:
+        literals: All literals of the script.
+        index: Position to test.
+
+    Returns:
+        True for ``/C `` followed by command text (not a ``{tmp}`` program)
+        and ``{cmd}``.
+    """
+    return (
+        literals[index].strip().lower() == "/c"
+        and 0 < index < len(literals) - 2
+        and literals[index + 2].lower() == "{cmd}"
+        and not INSTALLER_EXEC.match(literals[index + 1])
+    )
 
 
 def parse_installer_commands(
     literals: Sequence[str],
-) -> tuple[list[InstallerCommand], list[str]]:
-    r"""Find the ``cmd /C "{tmp}\TOOL" ...`` commands of an install script.
+) -> tuple[list[InstallerAction], list[str]]:
+    r"""Find what an install script does in the game folder after unpacking.
+
+    Three shapes are recognised, in program order: ``cmd /C "{tmp}\TOOL" ...``
+    with a known helper, plain ``cmd /C`` commands (``del``, ``rd``,
+    ``copy /b``, ``move``) and unarc.dll calls that unpack an archive from the
+    game folder.
 
     Args:
         literals: String literals from :func:`installer_literals`.
 
     Returns:
-        The commands unfit can replay, and the names of other tools the
-        script runs that way in the game folder (tools that only work on the
-        installer's temp files, such as an ``arc.ini`` rewrite, are left out).
+        The actions unfit can replay, and descriptions of other programs or
+        commands the script runs in the game folder (tools that only work on
+        the installer's temp files, such as an ``arc.ini`` rewrite, are left
+        out).
 
     Raises:
-        UnfitError: When a known tool is called in a way unfit cannot replay.
+        UnfitError: When a known tool or command is used in a way unfit
+            cannot replay.
     """
-    commands: list[InstallerCommand] = []
+    actions: list[InstallerAction] = []
     others: list[str] = []
+    markers = 0
+
+    def origin() -> str:
+        return f"setup.exe command {len(actions) - markers + 1}"
+
     for index, literal in enumerate(literals):
+        found = (
+            parse_archive_unpack(literals, index, origin())
+            or parse_volume_unpack(literals, index, origin())
+            or parse_build_script_run(literals, index, origin())
+            or parse_batch_call(literals, index, origin())
+        )
+        if isinstance(found, VOLUME_MARKERS):
+            markers += 1
+            found = dataclasses.replace(found, origin=f"setup.exe {found.volume}")
+        if found is not None:
+            actions.append(found)
+            continue
+        if is_shell_command(literals, index):
+            command = parse_shell_command(literals, index, origin())
+            in_game = bool(INSTALLER_WORKDIR.match(literals[index - 1]))
+            if command is not None:
+                actions.append(command)
+            elif in_game and literals[index + 1].strip() not in others:
+                others.append(literals[index + 1].strip())
+            continue
         match = INSTALLER_EXEC.match(literal)
         if not match or index == 0 or literals[index - 1].strip().lower() != "/c":
             continue
-        tool = match.group(1).lower()
+        tool = PureWindowsPath(match.group(1)).name.lower()
         if tool not in INSTALLER_TOOLS:
-            in_game = index >= 2 and INSTALLER_WORKDIR.match(literals[index - 2])
+            in_game = index >= 2 and bool(INSTALLER_WORKDIR.match(literals[index - 2]))
             if in_game and tool not in others:
                 others.append(tool)
             continue
-        origin = f"setup.exe command {len(commands) + 1}"
-        commands.append(parse_installer_command(literals, index, origin))
-    return commands, others
+        actions.append(parse_installer_command(literals, index, origin()))
+    return actions, others
+
+
+def input_found(root: Path, workdir: Path, probe: str) -> bool:
+    """Return True when a chain input is in its working folder or in the root.
+
+    Args:
+        root: Unpacked folder.
+        workdir: The chain's working folder.
+        probe: Input as written in the script; wildcards match in ``workdir``
+            only.
+
+    Returns:
+        True when at least one file fits.
+    """
+    if matching_files(workdir, probe):
+        return True
+    return not has_wildcard(probe) and resolve_case_insensitive(root, probe).is_file()
+
+
+def has_delete_targets(workdir: Path, chain: Chain) -> bool:
+    """Return True when a ``del``/``rd`` chain still has something to remove.
+
+    Args:
+        workdir: The chain's working folder.
+        chain: A chain whose steps read no files.
+
+    Returns:
+        True when a file or folder it names exists.
+    """
+    for step in chain.steps:
+        for target in step.args:
+            if step.tool == "rd" and resolve_case_insensitive(workdir, target).is_dir():
+                return True
+            if step.tool == "del" and matching_files(workdir, target):
+                return True
+    return False
 
 
 def place_installer_inputs(root: Path, command: InstallerCommand) -> Path | None:
     """Gather a command's inputs in its working folder.
 
     Inputs the extractor left in the game root are moved into the working
-    folder, where the installer would have unpacked them.
+    folder, where the installer would have unpacked them. Wildcard inputs are
+    only looked for in the working folder.
 
     Args:
         root: Unpacked folder.
@@ -2706,19 +3650,28 @@ def place_installer_inputs(root: Path, command: InstallerCommand) -> Path | None
 
     Returns:
         The working folder, or None when an input is missing (the command
-        already ran, or its optional volume was not unpacked).
+        already ran, or its optional volume was not unpacked) or, for a
+        command that only deletes, nothing it names is left.
     """
     workdir = resolve_case_insensitive(root, command.workdir)
+    probes = chain_probes(command.chain)
+    if not probes:
+        return workdir if has_delete_targets(workdir, command.chain) else None
     moves: list[Move] = []
     missing: list[str] = []
-    for probe in chain_probes(command.chain):
-        if resolve_case_insensitive(workdir, probe).is_file():
+    for probe in probes:
+        if matching_files(workdir, probe):
             continue
-        stray = resolve_case_insensitive(root, probe)
-        if stray.is_file():
+        stray = None if has_wildcard(probe) else resolve_case_insensitive(root, probe)
+        if stray is not None and stray.is_file():
             moves.append(Move(stray, resolve_case_insensitive(workdir, probe)))
         else:
             missing.append(probe)
+    missing += [
+        folder
+        for folder in chain_folder_probes(command.chain)
+        if not resolve_case_insensitive(workdir, folder).is_dir()
+    ]
     if missing:
         if moves:
             LOGGER.warning(
@@ -2738,16 +3691,17 @@ def place_installer_inputs(root: Path, command: InstallerCommand) -> Path | None
 def unpack_installer_tools(
     innoextract: str, setup: Path, staging: Path, names: Sequence[str]
 ) -> Path:
-    """Unpack the helper programs the install script runs from ``{tmp}``.
+    r"""Unpack the helper programs the install script runs from ``{tmp}``.
 
     Args:
         innoextract: The ``innoextract`` binary.
         setup: The pack's installer.
         staging: Empty folder inside the destination to unpack into.
-        names: Program names, e.g. ``x5.exe``.
+        names: Program paths below ``{tmp}``, e.g. ``x5.exe`` or
+            ``_Redist\builder.exe``.
 
     Returns:
-        The folder holding the programs.
+        The folder holding the programs (what ``{tmp}`` stands for).
 
     Raises:
         UnfitError: When the staging folder cannot be cleared or a program is
@@ -2757,7 +3711,7 @@ def unpack_installer_tools(
         raise UnfitError(f"cannot clear {staging}")
     command = [innoextract, "--extract", "--silent", "--output-dir", str(staging)]
     for name in names:
-        command += ["--include", f"tmp/{name}"]
+        command += ["--include", f"tmp/{PureWindowsPath(name).as_posix()}"]
     run_tool([*command, str(setup)], setup.parent, wine=False)
     folder = staging / "tmp"
     for name in names:
@@ -2766,45 +3720,254 @@ def unpack_installer_tools(
     return folder
 
 
-def has_pending_input(root: Path, commands: Sequence[InstallerCommand]) -> bool:
-    """Return True when an unpacked input still exists, so replay has work to do.
+@dataclasses.dataclass(frozen=True)
+class InstallerFiles:
+    """The files ``setup.exe`` carries, lowercase, relative, with ``/``."""
 
-    Inputs that an earlier command creates (e.g. the archive a later command
-    patches in place) do not count: they stay after a finished replay.
+    tmp: frozenset[str]
+    app: frozenset[str]
+
+
+def installer_files(innoextract: str, setup: Path) -> InstallerFiles:
+    """List the files ``setup.exe`` carries for ``{tmp}`` and the game folder.
+
+    fitgirl-extractor copies the game-folder ones into every destination it
+    unpacks to; the ``{tmp}`` ones are the helpers innoextract can unpack.
+
+    Args:
+        innoextract: The ``innoextract`` binary.
+        setup: The pack's installer.
+
+    Returns:
+        Both lists.
+
+    Raises:
+        UnfitError: When ``innoextract`` cannot list the installer.
+    """
+    result = subprocess.run(
+        [innoextract, "--list", "--quiet", str(setup)],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        errors="replace",
+        check=False,
+    )
+    if result.returncode != 0:
+        detail = (result.stderr.strip().splitlines() or ["no output"])[-1]
+        raise UnfitError(f"innoextract cannot list {setup.name}: {detail}")
+    entries: dict[str, set[str]] = {"app": set(), "tmp": set()}
+    for match in INNOEXTRACT_ENTRY.finditer(result.stdout):
+        entries[match.group(1)].add(match.group(2).lower())
+    return InstallerFiles(frozenset(entries["tmp"]), frozenset(entries["app"]))
+
+
+@dataclasses.dataclass(frozen=True)
+class ArchiveTools:
+    """What unpacking an archive from the game folder needs."""
+
+    toolchain: Toolchain
+    setup: Path
+    installer_files: frozenset[str]
+
+
+def move_archive_files(scratch: Path, target: Path, skip: frozenset[str]) -> int:
+    """Move what the extractor unpacked into the target folder.
+
+    Args:
+        scratch: The extractor's destination.
+        target: Folder the install script unpacks the archive into.
+        skip: Lowercase relative paths to leave out (the installer's own
+            files, which the extractor copies into every destination).
+
+    Returns:
+        How many files were moved.
+    """
+    moved = 0
+    for dirpath, dirnames, filenames in os.walk(scratch):
+        dirnames[:] = [name for name in dirnames if name not in SKIP_DIRS]
+        folder = Path(dirpath)
+        relative_dir = folder.relative_to(scratch)
+        for filename in filenames:
+            relative = relative_dir / filename
+            if relative.as_posix().lower() in skip:
+                continue
+            destination = resolve_case_insensitive(target, str(relative))
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            (folder / filename).replace(destination)
+            moved += 1
+    return moved
+
+
+def unpack_game_archive(root: Path, action: ArchiveUnpack, tools: ArchiveTools) -> None:
+    """Unpack an archive from the game folder into the folder the script names.
+
+    The archive is then deleted, as the installer's unpacker does.
 
     Args:
         root: Unpacked folder.
-        commands: Commands from the install script.
+        action: The archive and its target folder.
+        tools: Wine, the extractor and the installer's own files.
+
+    Raises:
+        UnfitError: When the extractor fails or unpacks nothing.
+    """
+    archive = resolve_case_insensitive(root, action.archive)
+    target = resolve_case_insensitive(root, action.target)
+    moved = unpack_one_archive(root, archive, target, tools)
+    archive.unlink()
+    where = action.target or "."
+    print(f"  {action.origin}: unpacked {archive.name}, {moved} file(s) into {where}")
+
+
+def unpack_one_archive(
+    root: Path, archive: Path, target: Path, tools: ArchiveTools
+) -> int:
+    """Unpack one FreeArc archive into a folder of the game.
+
+    fitgirl-extractor only reads ``*.bin`` volumes beside ``setup.exe`` and
+    copies the installer's own files into every destination, so the archive
+    is linked into a staging folder as a volume, unpacked into a scratch
+    folder in the game, and only its own files are moved into place.
+
+    Args:
+        root: Unpacked folder, which holds the scratch folder.
+        archive: The archive or pack volume.
+        target: Folder to move its files into.
+        tools: Wine, the extractor and the installer's own files.
 
     Returns:
-        True when such an input is in its working folder or in the root.
+        How many files were moved.
+
+    Raises:
+        UnfitError: When the extractor fails or unpacks nothing.
+    """
+    staging = STATE_DIR / "staging" / f"{os.getpid()}-archive"
+    scratch = root / ARCHIVE_SCRATCH_DIR
+    for folder in (staging, scratch):
+        if not remove_tree(folder):
+            raise UnfitError(f"cannot clear {folder}")
+    staging.mkdir(parents=True)
+    try:
+        (staging / "setup.exe").symlink_to(tools.setup)
+        volume = staging / f"{archive.stem}{EXTRACTOR_VOLUME_SUFFIX}"
+        volume.symlink_to(archive)
+        flags = ExtractFlags(skip_bin_check=True, skip_verify=True)
+        run_tool(
+            build_extract_command(tools.toolchain, staging, scratch, flags),
+            staging,
+            wine=True,
+        )
+        moved = move_archive_files(scratch, target, tools.installer_files)
+    finally:
+        remove_tree(staging)
+        remove_tree(scratch)
+    if not moved:
+        raise UnfitError(f"the extractor unpacked nothing from {archive.name}")
+    return moved
+
+
+def batch_steps(script: Path) -> list[Step]:
+    """Parse a batch file the install script calls: one command per line.
+
+    Args:
+        script: The ``.bat`` file.
+
+    Returns:
+        The steps; each line runs on its own, as ``cmd`` runs them.
+
+    Raises:
+        UnfitError: For commands unfit does not replay.
+    """
+    steps: list[Step] = []
+    text = script.read_text(encoding="cp1252", errors="replace")
+    for number, raw_line in enumerate(text.splitlines(), start=1):
+        line = raw_line.strip()
+        if not line or BATCH_NOISE.match(line):
+            continue
+        steps.append(parse_shell_step(line, f"{script.name}:{number}"))
+    return steps
+
+
+def script_has_work(root: Path, action: BuildScriptRun, scripts: BuildScripts) -> bool:
+    """Return True when some chain of a named script can run in its folder.
+
+    Args:
+        root: Unpacked folder.
+        action: The script and its folder.
+        scripts: The pack's parsed scripts.
+
+    Returns:
+        True when at least one chain has its inputs in the folder.
+    """
+    workdir = resolve_case_insensitive(root, action.workdir)
+    batches = scripts.find(action.script) or []
+    tally = PostInstallTally()
+    return any(plan_in_folder(workdir, batch, tally) for batch in batches)
+
+
+def has_pending_input(
+    root: Path,
+    actions: Sequence[InstallerAction],
+    scripts: BuildScripts | None = None,
+) -> bool:
+    """Return True when some action would run, so replay has work to do.
+
+    An archive counts while it exists, a build script while one of its chains
+    has its inputs. A command counts when every input it reads is in its
+    working folder or the root, apart from inputs an earlier command creates
+    (e.g. the archive a later command patches in place), which stay after a
+    finished replay.
+
+    Args:
+        root: Unpacked folder.
+        actions: Actions from the install script.
+        scripts: The pack's parsed ``build*.bat`` scripts, if it has any.
+
+    Returns:
+        True when an action still has its inputs.
     """
     produced: set[str] = set()
-    for command in commands:
-        folder = PureWindowsPath(command.workdir)
-        workdir = resolve_case_insensitive(root, command.workdir)
-        for probe in chain_probes(command.chain):
-            if (folder / probe).as_posix().lower() in produced:
-                continue
-            for base in (workdir, root):
-                if resolve_case_insensitive(base, probe).is_file():
-                    return True
+    for action in actions:
+        if isinstance(action, ArchiveUnpack):
+            if resolve_case_insensitive(root, action.archive).is_file():
+                return True
+            continue
+        if isinstance(action, BuildScriptRun):
+            if scripts is not None and script_has_work(root, action, scripts):
+                return True
+            continue
+        if not isinstance(action, InstallerCommand):
+            continue
+        folder = PureWindowsPath(action.workdir)
+        workdir = resolve_case_insensitive(root, action.workdir)
+        probes = [
+            probe
+            for probe in chain_probes(action.chain)
+            if (folder / probe).as_posix().lower() not in produced
+        ]
+        folders_present = all(
+            resolve_case_insensitive(workdir, folder).is_dir()
+            for folder in chain_folder_probes(action.chain)
+        )
+        inputs_present = all(input_found(root, workdir, probe) for probe in probes)
+        if probes and inputs_present and folders_present:
+            return True
         produced.update(
             (folder / output).as_posix().lower()
-            for step in command.chain.steps
+            for step in action.chain.steps
             for output in step_files(step).outputs
         )
     return False
 
 
-def read_installer_commands(setup: Path) -> list[InstallerCommand] | None:
-    """Read the replayable commands of an install script.
+def read_installer_commands(setup: Path) -> list[InstallerAction] | None:
+    """Read the replayable actions of an install script.
 
     Args:
         setup: The pack's installer.
 
     Returns:
-        The commands, or None when the header cannot be read (logged).
+        The actions, or None when the header cannot be read (logged).
 
     Raises:
         UnfitError: When a known tool is called in a way unfit cannot replay.
@@ -2814,35 +3977,204 @@ def read_installer_commands(setup: Path) -> list[InstallerCommand] | None:
     except (UnfitError, OSError) as error:
         LOGGER.warning("install script commands not checked: %s", error)
         return None
-    commands, others = parse_installer_commands(installer_literals(header))
+    actions, others = parse_installer_commands(installer_literals(header))
     for tool in others:
         LOGGER.warning("%s also runs %s, which unfit does not replay", setup.name, tool)
-    return commands
+    return actions
 
 
-def replay_installer_commands(dest: Path, wine: Path, setup: Path) -> int:
-    """Replay the helper commands the install script runs after unpacking.
+def helper_programs(
+    actions: Sequence[InstallerAction], carried: frozenset[str]
+) -> list[str]:
+    r"""Return the ``{tmp}`` programs the commands run that ``setup.exe`` carries.
+
+    Programs it does not carry come from a volume unpacked into ``{tmp}``,
+    such as ``work\fgpack.exe``; they are run from the pack's files.
+
+    Args:
+        actions: Actions from the install script.
+        carried: The ``{tmp}`` files of :func:`installer_files`.
+
+    Returns:
+        Their paths below ``{tmp}``, sorted, each once.
+    """
+    return sorted(
+        {
+            step.exe or step.tool
+            for action in actions
+            if isinstance(action, InstallerCommand)
+            for step in action.chain.steps
+            if step.tool in INSTALLER_TOOLS
+            and PureWindowsPath(step.exe or step.tool).as_posix().lower() in carried
+        }
+    )
+
+
+@dataclasses.dataclass(frozen=True)
+class InstallerReplay:
+    """The installer and what its actions may need."""
+
+    setup: Path
+    scripts: BuildScripts | None
+    extractor: Callable[[], Path] | None
+    workers: int
+
+
+class InstallerReplayer:
+    """Runs install-script actions in order, preparing tools when first needed."""
+
+    def __init__(
+        self,
+        context: PostInstallContext,
+        replay: InstallerReplay,
+        files: InstallerFiles,
+    ) -> None:
+        """Bind the destination, Wine, the installer and its file list."""
+        self._context = context
+        self._replay = replay
+        self._files = files
+        self._archive_tools: ArchiveTools | None = None
+        self._temp_bases: list[str] = []
+        self.tally = PostInstallTally()
+
+    def run(self, action: InstallerAction) -> None:
+        """Run one action, or count it as skipped when its inputs are gone.
+
+        Args:
+            action: The action to run.
+
+        Raises:
+            UnfitError: When the action fails.
+        """
+        root = self._context.root
+        if isinstance(action, ArchiveUnpack):
+            if not resolve_case_insensitive(root, action.archive).is_file():
+                self.tally.skipped += 1
+                return
+            tools = self.archive_tools(action.origin, action.archive)
+            unpack_game_archive(root, action, tools)
+            self.tally.ran += 1
+            return
+        if isinstance(action, VolumeUnpack):
+            return
+        if isinstance(action, TempVolumeUnpack):
+            self._temp_bases.append(action.base)
+            return
+        if isinstance(action, BuildScriptRun):
+            self.run_script(action)
+            return
+        if isinstance(action, BatchCall):
+            self.call_batch(action)
+            return
+        workdir = place_installer_inputs(root, action)
+        if workdir is None:
+            self.tally.skipped += 1
+            return
+        print(f"  {action.origin}: {action.chain.steps[0].tool}", flush=True)
+        trash = root / TRASH_DIR / action.origin.replace(" ", "-")
+        ChainRunner(self._context, workdir, trash).run(action.chain)
+        self.tally.ran += 1
+
+    def run_script(self, action: BuildScriptRun) -> None:
+        """Run a ``build*.bat`` in the folder the install script names.
+
+        Args:
+            action: The script and its folder.
+
+        Raises:
+            UnfitError: When the pack has no such script or a chain fails.
+        """
+        scripts = self._replay.scripts
+        batches = scripts.find(action.script) if scripts is not None else None
+        if batches is None:
+            raise UnfitError(f"{action.origin}: {action.script} is not in the pack")
+        workdir = resolve_case_insensitive(self._context.root, action.workdir)
+        print(f"  {action.origin}: {action.script} in {action.workdir or '.'}")
+        for batch in batches:
+            planned = plan_in_folder(workdir, batch, self.tally)
+            execute_batch(
+                self._context, batch, planned, self.tally, self._replay.workers
+            )
+
+    def call_batch(self, action: BatchCall) -> None:
+        r"""Run the lines of a ``{tmp}`` batch file in the folder the script names.
+
+        ``{tmp}`` is a folder of the game, one per ``{tmp}`` volume unpack
+        before this call; the batch file is looked for in each.
+
+        Args:
+            action: The call.
+
+        Raises:
+            UnfitError: When a line is not supported or fails.
+        """
+        root = self._context.root
+        found = [
+            resolve_case_insensitive(root, str(PureWindowsPath(base, action.script)))
+            for base in self._temp_bases
+        ]
+        script = next((path for path in found if path.is_file()), None)
+        if script is None:
+            print(f"  {action.origin}: {action.script} is not unpacked, skipped")
+            self.tally.skipped += 1
+            return
+        steps = batch_steps(script)
+        print(f"  {action.origin}: {action.script}, {len(steps)} command(s)")
+        workdir = resolve_case_insensitive(root, action.workdir)
+        trash = root / TRASH_DIR / action.origin.replace(" ", "-")
+        runner = ChainRunner(self._context, workdir, trash)
+        for step in steps:
+            runner.run(Chain(action.origin, (step,)))
+        self.tally.ran += 1
+
+    def archive_tools(self, origin: str, name: str) -> ArchiveTools:
+        """Resolve the extractor once.
+
+        Args:
+            origin: The action that needs it, for the message.
+            name: What it unpacks, for the message.
+
+        Returns:
+            What :func:`unpack_one_archive` needs.
+
+        Raises:
+            UnfitError: When no extractor was provided.
+        """
+        if self._archive_tools is None:
+            if self._replay.extractor is None:
+                raise UnfitError(f"{origin}: unpacking {name} needs fitgirl-extractor")
+            self._archive_tools = ArchiveTools(
+                Toolchain(self._context.wine, self._replay.extractor()),
+                self._replay.setup,
+                self._files.app,
+            )
+        return self._archive_tools
+
+
+def replay_installer_commands(
+    dest: Path,
+    wine: Path,
+    replay: InstallerReplay,
+    actions: Sequence[InstallerAction],
+) -> int:
+    """Replay what the install script does in the game folder after unpacking.
 
     Args:
         dest: Unpacked folder.
         wine: Wine binary for the helpers.
-        setup: The pack's installer.
+        replay: The installer, the pack's scripts and the extractor.
+        actions: The install script's actions, from
+            :func:`read_installer_commands`.
 
     Returns:
         0 when there was nothing to do or everything ran, 1 on failure.
 
     Raises:
-        UnfitError: When commands are pending and ``innoextract`` is missing.
+        UnfitError: When actions are pending and ``innoextract`` is missing.
     """
-    try:
-        commands = read_installer_commands(setup)
-    except UnfitError as error:
-        LOGGER.error("post-install: not replayed, %s", error)
-        return 1
-    if not commands:
-        return 0
-    if not has_pending_input(dest, commands):
-        print_tally(PostInstallTally(skipped=len(commands)))
+    setup = replay.setup
+    if not has_pending_input(dest, actions, replay.scripts):
+        print_tally(PostInstallTally(skipped=count_commands(actions)))
         return 0
     innoextract = shutil.which("innoextract")
     if innoextract is None:
@@ -2851,36 +4183,30 @@ def replay_installer_commands(dest: Path, wine: Path, setup: Path) -> int:
             f"innoextract is missing; {setup.name} rebuilds files with helpers it "
             f"carries. Install innoextract, then run: {rerun}"
         )
-    print(f"post-install: replaying {len(commands)} command(s) from {setup.name}")
-    names = sorted(
-        {
-            step.tool
-            for command in commands
-            for step in command.chain.steps
-            if step.tool in INSTALLER_TOOLS
-        }
-    )
+    count = count_commands(actions)
+    print(f"post-install: replaying {count} command(s) from {setup.name}")
     staging = dest / TOOL_STAGING_DIR
     trash_root = dest / TRASH_DIR
-    tally = PostInstallTally()
+    replayer: InstallerReplayer | None = None
     try:
+        files = installer_files(innoextract, setup)
+        names = helper_programs(actions, files.tmp)
+        scripts = replay.scripts
         context = PostInstallContext(
             root=dest,
-            scripts_root=dest,
+            scripts_root=scripts.scripts_root if scripts is not None else dest,
             wine=wine,
-            xdelta=Path("xdelta3"),
+            xdelta=Path(scripts.xdelta or "xdelta3") if scripts else Path("xdelta3"),
             windows_root=windows_path(wine, dest),
-            installer_tools=unpack_installer_tools(innoextract, setup, staging, names),
+            installer_tools=(
+                unpack_installer_tools(innoextract, setup, staging, names)
+                if names
+                else None
+            ),
         )
-        for command in commands:
-            workdir = place_installer_inputs(dest, command)
-            if workdir is None:
-                tally.skipped += 1
-                continue
-            print(f"  {command.origin}: {command.chain.steps[0].tool}", flush=True)
-            trash = trash_root / command.origin.replace(" ", "-")
-            ChainRunner(context, workdir, trash).run(command.chain)
-            tally.ran += 1
+        replayer = InstallerReplayer(context, replay, files)
+        for action in actions:
+            replayer.run(action)
     except (UnfitError, OSError) as error:
         LOGGER.error("post-install: failed at %s", error)
         return 1
@@ -2888,7 +4214,7 @@ def replay_installer_commands(dest: Path, wine: Path, setup: Path) -> int:
         remove_tree(staging)
         if trash_root.is_dir() and not any(trash_root.iterdir()):
             trash_root.rmdir()
-    print_tally(tally)
+    print_tally(replayer.tally)
     return 0
 
 
@@ -3478,6 +4804,7 @@ class FinishSteps:
     setup: Path | None
     post_install: bool
     verify: bool
+    extractor: Callable[[], Path] | None = None
 
 
 def finish_destination(
@@ -3490,8 +4817,8 @@ def finish_destination(
         wine: Wine binary for post-install helpers.
         bar: Progress renderer for hashing.
         steps: The installer whose commands to replay (None: only
-            ``build*.bat``), whether to replay at all, and whether to check
-            against ``_Redist/fitgirl.md5``.
+            ``build*.bat``), whether to replay at all, whether to check
+            against ``_Redist/fitgirl.md5``, and how to get the extractor.
 
     Returns:
         0 when every enabled step succeeded, 1 otherwise.
@@ -3499,11 +4826,13 @@ def finish_destination(
     post_code = 0
     if steps.post_install:
         repair_layout(dest)
-        post_code = run_post_install(dest, wine, setup=steps.setup)
+        post_code = run_post_install(
+            dest, wine, setup=steps.setup, extractor=steps.extractor
+        )
     verify_code = post_extract_verify(dest, bar) if steps.verify else 0
     print(
-        "note: _Redist installers, registry entries, shortcuts and install-script "
-        "renames are not applied - run the redistributables if the game needs them"
+        "note: _Redist installers, registry entries and shortcuts are not "
+        "applied - run the redistributables if the game needs them"
     )
     return 0 if post_code == 0 and verify_code == 0 else 1
 
@@ -3554,6 +4883,7 @@ def run_extract(
             setup=pack.setup,
             post_install=code == 0 and not options.skip_post_install,
             verify=not options.skip_verify,
+            extractor=lambda: tools.extractor,
         ),
     )
     if exclude:
@@ -3565,7 +4895,13 @@ def run_extract(
 
 
 def run_finish(
-    dest: Path, wine: Path, bar: ProgressBar, *, setup: Path | None, skip_verify: bool
+    dest: Path,
+    wine: Path,
+    bar: ProgressBar,
+    *,
+    setup: Path | None,
+    skip_verify: bool,
+    extractor: Callable[[], Path] | None = None,
 ) -> int:
     """Replay post-install steps on an already unpacked folder, then verify.
 
@@ -3575,6 +4911,8 @@ def run_finish(
         bar: Progress renderer for hashing.
         setup: The pack's installer, to replay its commands; None skips them.
         skip_verify: Skip the check against ``_Redist/fitgirl.md5``.
+        extractor: Returns ``fitgirl-extractor.exe``, resolved only when the
+            install script unpacks an archive from the game folder.
 
     Returns:
         0 when everything succeeded, 1 otherwise.
@@ -3588,7 +4926,12 @@ def run_finish(
         dest,
         wine,
         bar,
-        FinishSteps(setup=setup, post_install=True, verify=not skip_verify),
+        FinishSteps(
+            setup=setup,
+            post_install=True,
+            verify=not skip_verify,
+            extractor=extractor,
+        ),
     )
     if code != 0 and setup is None:
         print(
@@ -3725,6 +5068,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 bar,
                 setup=setup,
                 skip_verify=args.skip_verify,
+                extractor=functools.partial(ensure_extractor, args.extractor),
             )
         pack = find_pack_files(args.pack_dir.expanduser().resolve())
         if args.check:
