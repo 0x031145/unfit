@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import shutil
 import sys
 from collections.abc import Callable, Sequence
@@ -513,3 +514,12 @@ def test_check_volumes_rejects_when_all_volumes_unusable(
 
     with pytest.raises(unfit.UnfitError, match="no usable volumes"):
         unfit.check_volumes(pack, bar, allow_partial=True)
+
+
+def test_the_version_matches_the_project_file() -> None:
+    project = Path(unfit.__file__).with_name("pyproject.toml").read_text()
+
+    declared = re.search(r'^version = "([^"]+)"$', project, re.MULTILINE)
+
+    assert declared is not None
+    assert declared.group(1) == unfit.UNFIT_VERSION

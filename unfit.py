@@ -42,7 +42,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import NamedTuple, TextIO
 
-UNFIT_VERSION = "0.1.0"
+UNFIT_VERSION = "0.2.0"
 EXTRACTOR_VERSION = "0.2.1"
 EXTRACTOR_SHA256 = "d4dbe676ee1b9eb23b9dc416ec69654da717c59aa89cb125557b11af59d98054"
 EXTRACTOR_URL = (
