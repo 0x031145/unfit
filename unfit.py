@@ -3100,8 +3100,8 @@ class BuildScriptRun:
 class VolumeUnpack:
     """A pack volume the install script unpacks into a folder of the game.
 
-    The extractor already unpacked every volume; the unpack only marks where
-    the commands after it belong.
+    The extractor already unpacked every volume; this matters when volumes
+    hold the same file, see :func:`shared_input_volumes`.
     """
 
     origin: str
@@ -3866,6 +3866,45 @@ def unpack_one_archive(
     return moved
 
 
+def shared_input_volumes(
+    root: Path, actions: Sequence[InstallerAction]
+) -> frozenset[str]:
+    """Return the volumes that must be unpacked again, one at a time.
+
+    Some packs ship one file per optional volume under the same name (e.g. a
+    patch per voice-over language) and apply each right after unpacking its
+    volume. The extractor unpacks all volumes up front, so only the last
+    copy is left. A volume counts when the commands that follow it read a
+    file that the commands after another volume read too, and that file is
+    still there (nothing applied yet).
+
+    Args:
+        root: Unpacked folder.
+        actions: The install script's actions.
+
+    Returns:
+        Lowercase volume names; empty when there is nothing to redo.
+    """
+    reads: dict[str, set[str]] = {}
+    current: str | None = None
+    for action in actions:
+        if isinstance(action, VolumeUnpack):
+            current = action.volume.lower()
+            reads.setdefault(current, set())
+        elif isinstance(action, (ArchiveUnpack, TempVolumeUnpack)):
+            current = None
+        elif current is not None and isinstance(action, InstallerCommand):
+            folder = PureWindowsPath(action.workdir)
+            reads[current].update(
+                str(folder / probe).lower() for probe in chain_probes(action.chain)
+            )
+    counts = Counter(path for paths in reads.values() for path in paths)
+    shared = {path for path, count in counts.items() if count > 1}
+    if not any(matching_files(root, path) for path in shared):
+        return frozenset()
+    return frozenset(volume for volume, paths in reads.items() if paths & shared)
+
+
 def batch_steps(script: Path) -> list[Step]:
     """Parse a batch file the install script calls: one command per line.
 
@@ -4034,8 +4073,18 @@ class InstallerReplayer:
         self._replay = replay
         self._files = files
         self._archive_tools: ArchiveTools | None = None
+        self._redo: frozenset[str] = frozenset()
         self._temp_bases: list[str] = []
+        self._skip_segment = False
         self.tally = PostInstallTally()
+
+    def plan(self, actions: Sequence[InstallerAction]) -> None:
+        """Decide once, before anything runs, which volumes to unpack again.
+
+        Args:
+            actions: All actions of the install script.
+        """
+        self._redo = shared_input_volumes(self._context.root, actions)
 
     def run(self, action: InstallerAction) -> None:
         """Run one action, or count it as skipped when its inputs are gone.
@@ -4047,6 +4096,8 @@ class InstallerReplayer:
             UnfitError: When the action fails.
         """
         root = self._context.root
+        if isinstance(action, (ArchiveUnpack, VolumeUnpack, TempVolumeUnpack)):
+            self._skip_segment = False
         if isinstance(action, ArchiveUnpack):
             if not resolve_case_insensitive(root, action.archive).is_file():
                 self.tally.skipped += 1
@@ -4056,12 +4107,16 @@ class InstallerReplayer:
             self.tally.ran += 1
             return
         if isinstance(action, VolumeUnpack):
+            self.unpack_volume(action)
             return
         if isinstance(action, TempVolumeUnpack):
             self._temp_bases.append(action.base)
             return
         if isinstance(action, BuildScriptRun):
             self.run_script(action)
+            return
+        if self._skip_segment:
+            self.tally.skipped += 1
             return
         if isinstance(action, BatchCall):
             self.call_batch(action)
@@ -4095,6 +4150,37 @@ class InstallerReplayer:
             execute_batch(
                 self._context, batch, planned, self.tally, self._replay.workers
             )
+
+    def unpack_volume(self, action: VolumeUnpack) -> None:
+        """Unpack a volume again when its file was overwritten by another one.
+
+        Without the volume in the pack, the commands up to the next unpack
+        are skipped: they would apply another volume's file.
+
+        Args:
+            action: The volume and its target folder.
+
+        Raises:
+            UnfitError: When the extractor fails.
+        """
+        if action.volume.lower() not in self._redo:
+            return
+        pack_dir = self._replay.setup.parent
+        volume = resolve_case_insensitive(pack_dir, action.volume)
+        if not volume.is_file():
+            print(f"  {action.origin}: {action.volume} is not in the pack, skipped")
+            self._skip_segment = True
+            return
+        root = self._context.root
+        target = resolve_case_insensitive(root, action.target)
+        tools = self.archive_tools(action.origin, volume.name)
+        moved = unpack_one_archive(root, volume, target, tools)
+        where = action.target or "."
+        print(
+            f"  {action.origin}: unpacked {volume.name} again into {where}, "
+            f"{moved} file(s)"
+        )
+        self.tally.ran += 1
 
     def call_batch(self, action: BatchCall) -> None:
         r"""Run the lines of a ``{tmp}`` batch file in the folder the script names.
@@ -4205,6 +4291,7 @@ def replay_installer_commands(
             ),
         )
         replayer = InstallerReplayer(context, replay, files)
+        replayer.plan(actions)
         for action in actions:
             replayer.run(action)
     except (UnfitError, OSError) as error:

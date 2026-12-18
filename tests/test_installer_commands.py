@@ -983,6 +983,29 @@ for _voice in VOICES:
         "{tmp}\\mover.bat",
         "{cmd}",
     ]
+MOVER = "@echo off\r\nmove new\\Data\\*.stream Data\r\nrd /q /s new\r\n"
+
+
+def make_voice_pack(root: Path) -> tuple[Path, Path]:
+    """The pack with voice volumes a and b, and the folder the extractor left."""
+    pack = make_pack(root, VOICE_SCRIPT)
+    for voice in ("a", "b"):
+        inner = zip_bytes({"inner.x5n": f"Data/{voice}.stream={voice}".encode()})
+        write(pack / f"fg-optional-{voice}-vo.bin", inner)
+    dest = root / "game"
+    write(dest / "Data/keep.txt", b"keep")
+    write(dest / "inner.x5n", b"Data/b.stream=b")
+    write(dest / "mover/mover.bat", MOVER.encode())
+    manifest = "".join(
+        f"{md5(data)} *..\\Data\\{name}\r\n"
+        for name, data in (
+            ("keep.txt", b"keep"),
+            ("a.stream", b"a"),
+            ("b.stream", b"b"),
+        )
+    )
+    write(dest / "_Redist/fitgirl.md5", manifest.encode())
+    return pack, dest
 
 
 def test_parse_reads_volume_unpacks_and_batch_calls() -> None:
@@ -997,6 +1020,44 @@ def test_parse_reads_volume_unpacks_and_batch_calls() -> None:
     assert actions[3] == unfit.BatchCall("setup.exe command 2", "", "mover.bat")
     assert unfit.count_commands(actions) == 6
     assert others == []
+
+
+def test_finish_unpacks_each_voice_volume_before_its_patch(
+    tmp_path: Path,
+    fake_wine: Path,
+    extractor_stub: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    pack, dest = make_voice_pack(tmp_path)
+
+    code = finish_audio(pack, dest, fake_wine, extractor_stub)
+    output = capsys.readouterr().out
+
+    assert code == 0, output
+    assert (dest / "Data/a.stream").read_bytes() == b"a"
+    assert (dest / "Data/b.stream").read_bytes() == b"b"
+    assert "fg-optional-c-vo.bin is not in the pack, skipped" in output
+    assert "unpacked fg-optional-a-vo.bin again into ., 1 file(s)" in output
+    assert sorted(path.name for path in dest.iterdir()) == ["Data", "_Redist", "mover"]
+    assert "3 ok, 0 bad, 0 missing" in output
+
+
+def test_finish_twice_does_not_unpack_the_voices_again(
+    tmp_path: Path,
+    fake_wine: Path,
+    extractor_stub: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    pack, dest = make_voice_pack(tmp_path)
+    assert finish_audio(pack, dest, fake_wine, extractor_stub) == 0
+    capsys.readouterr()
+
+    code = finish_audio(pack, dest, fake_wine, extractor_stub)
+    output = capsys.readouterr().out
+
+    assert code == 0, output
+    assert "again" not in output
+    assert "3 ok, 0 bad, 0 missing" in output
 
 
 def test_a_wildcard_move_needs_a_folder(tmp_path: Path, fake_wine: Path) -> None:

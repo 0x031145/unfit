@@ -310,7 +310,7 @@ recognises these shapes:
 | build script | `{app}\FOLDER\`, `{tmp}\work\buildNN.bat` | the pack's script, run in `FOLDER` at this point |
 | batch call | `{app}\FOLDER\`, `/C call `, `{tmp}\NAME.bat`, `{cmd}` | a batch file from a `{tmp}` volume; each line a command as above |
 | archive | `{tmp}\arc.ini`, `{tmp}\unarc.dll`, `{app}\FOLDER\`, `{app}\ARCHIVE` | archives in the game folder |
-| volume | `{tmp}\arc.ini`, `{tmp}\unarc.dll`, `{app}\FOLDER\` or `[BASE,] {tmp}\`, `{src}\VOLUME.bin` | the extractor already unpacked it |
+| volume | `{tmp}\arc.ini`, `{tmp}\unarc.dll`, `{app}\FOLDER\` or `[BASE,] {tmp}\`, `{src}\VOLUME.bin` | the extractor already unpacked it; see below |
 
 Wildcards are accepted only in the last part of the files `del` removes,
 `copy` reads and `move` moves into a folder, so they stay inside `FOLDER`.
@@ -348,6 +348,15 @@ files are moved into `FOLDER`. The extractor also copies the installer's own
 files (`_Redist\...`) into every destination; those are left out, using the
 list `innoextract --list` gives. The archive is then deleted, as the
 installer's unpacker does. A missing archive is skipped.
+
+Volumes are the extractor's job, with one exception. Some packs ship one file
+under the same name in several volumes, e.g. an `inner.x5n` patch per
+optional voice-over language, and apply each right after unpacking its
+volume. The extractor unpacks all volumes up front, so only the last copy is
+left. When the commands after two or more volumes read the same file and it
+is still there, `unfit` unpacks each of those volumes again, the same way as
+an archive, right before its commands. The commands of such a volume that is
+not in the pack are skipped.
 
 `unfit --finish DIR` alone cannot read the installer; use
 `unfit --finish PACK_DIR -d DIR` on a folder unpacked by an older unfit.
