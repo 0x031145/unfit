@@ -135,7 +135,12 @@ def test_root_fixups_reuse_a_folder_with_other_case(tmp_path: Path) -> None:
 
     moves = unfit.plan_root_fixups(tmp_path, {"Game/Data/x.pak": md5(b"pak")})
 
-    assert moves == [unfit.Move(tmp_path / "x.pak", tmp_path / "game/data/x.pak")]
+    assert [move.source for move in moves] == [tmp_path / "x.pak"]
+    assert moves[0].target.name == "x.pak"
+    assert moves[0].target.parent.samefile(tmp_path / "game/data")
+    unfit.apply_moves(moves)
+    assert [entry.name for entry in tmp_path.iterdir()] == ["game"]
+    assert (tmp_path / "game/data/x.pak").read_bytes() == b"pak"
 
 
 @pytest.mark.skipif(
@@ -249,9 +254,20 @@ def test_copy_onto_a_source_spelled_in_other_case_appends(tmp_path: Path) -> Non
     assert not (tmp_path / unfit.TRASH_DIR / "t").exists()
 
 
+def ignores_case(folder: Path) -> bool:
+    """Tell whether ``folder``'s file system treats names differing in case as one."""
+    probe = write(folder / "case-probe")
+    try:
+        return (folder / "CASE-PROBE").exists()
+    finally:
+        probe.unlink()
+
+
 def test_names_differing_only_in_case_resolve_the_same_way_every_time(
     tmp_path: Path,
 ) -> None:
+    if ignores_case(tmp_path):
+        pytest.skip("the file system cannot hold names differing only in case")
     write(tmp_path / "data/x.pak")
     write(tmp_path / "Data/x.pak")
 
