@@ -35,5 +35,7 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: ${{ matrix.python-version }}
+      - if: runner.os == 'Linux'
+        run: sudo apt-get install --yes bubblewrap
       - run: uv sync
       - run: uv run pytest --cov=unfit --cov-report=term-missing

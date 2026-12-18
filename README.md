@@ -70,13 +70,16 @@ mismatch, and calls `FreeArcExtract` in a worker process under Wine.
   `~/.local/share/unfit/` on Linux or
   `~/Library/Application Support/unfit/` on macOS, and checked against a
   pinned SHA-256.
+- `bubblewrap` (`bwrap`) on Linux, to run the pack's programs in a sandbox
+  (see [Sandbox](#sandbox)). Without it, unfit warns and runs them
+  unsandboxed.
 - `xdelta3`, only for packs whose post-install scripts apply xdelta patches.
 - `innoextract`, only for packs whose install script rebuilds or unpacks
   files after the volumes (see
   [Install-script commands](#install-script-commands)).
 
-Both are packaged: `sudo dnf install xdelta innoextract` on Fedora,
-`sudo apt install xdelta3 innoextract` on Debian/Ubuntu,
+All are packaged: `sudo dnf install bubblewrap xdelta innoextract` on
+Fedora, `sudo apt install bubblewrap xdelta3 innoextract` on Debian/Ubuntu,
 `brew install xdelta innoextract` on macOS.
 
 unfit removes `NoDefaultCurrentDirectoryInExePath` from the environment it
@@ -121,6 +124,7 @@ unfit --finish DIR              same, without the commands in setup.exe
 | `--allow-partial` | skip damaged or missing required volumes instead of aborting (missing optional volumes are already ignored) |
 | `--extractor PATH` | use another `fitgirl-extractor.exe` |
 | `--wine PATH` | use another Wine binary |
+| `--no-sandbox` | run without the bubblewrap sandbox, and without the warning where there is none |
 | `--no-progress` | no progress line (useful in logs) |
 | `-q, --quiet` | hide extractor output; unfit's own lines still print |
 | `-v, --verbose` | ask the extractor for per-file detail |
@@ -397,6 +401,35 @@ from the game folder, like the `work` folder above.
 
 `unfit --finish DIR` alone cannot read the installer; use
 `unfit --finish PACK_DIR -d DIR` on a folder unpacked by an older unfit.
+
+### Sandbox
+
+A repack is a set of Windows programs from the internet: `unarc.dll` and its
+decompressors, and the helpers its scripts call. On Linux, unfit runs
+everything that touches the pack inside a
+[bubblewrap](https://github.com/containers/bubblewrap) sandbox: unfit starts
+itself again in it, and Wine, `innoextract` and `xdelta3` run there too. In
+the sandbox:
+
+- only the destination, unfit's Wine prefix and its state folder (logs and
+  staging) can be written; the pack is read-only;
+- of the home folder, only those folders and, read-only, Wine, Python and
+  the extractor are visible; `/tmp` is private;
+- there is no network, and other processes are not visible;
+- only a few variables (locale, `PATH`, `WINE*`, `UNFIT_*`) are passed on,
+  so tokens in the environment stay outside;
+- the sandbox has its own session, so it cannot type into the terminal.
+
+The extractor is downloaded before the sandbox starts, including for
+`--finish`. `--check` and `--dry-run` start no Wine and run unsandboxed.
+Ctrl+C and `kill` reach the sandboxed run, which stops Wine and cleans up
+as usual.
+
+When `bwrap` is missing or the system does not allow it (no unprivileged
+user namespaces), and on macOS, unfit warns and runs unsandboxed;
+`--no-sandbox` does that without the warning. A Wine wrapper script outside
+the system folders may not find its real Wine in the sandbox; point
+`--wine` at the Wine binary itself.
 
 ## Limitations
 

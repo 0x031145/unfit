@@ -894,10 +894,6 @@ def macos_wine_candidates() -> list[Path]:
 def detect_wine(explicit: Path | None) -> Path:
     """Locate a Wine binary and confirm it runs.
 
-    Order: ``--wine``, ``$UNFIT_WINE``, ``wine`` on PATH, then platform
-    locations (macOS Wine/Heroic bundles or Linux Proton runtimes). A Wine
-    the user names must be usable; unfit does not fall back to another one.
-
     Args:
         explicit: The ``--wine`` argument, if given.
 
@@ -907,6 +903,28 @@ def detect_wine(explicit: Path | None) -> Path:
     Raises:
         UnfitError: If nothing usable is found, a named Wine is not an
             executable file, or Wine refuses to start.
+    """
+    wine = locate_wine(explicit)
+    check_wine(wine)
+    return wine
+
+
+def locate_wine(explicit: Path | None) -> Path:
+    """Find the Wine binary to use, without starting it.
+
+    Order: ``--wine``, ``$UNFIT_WINE``, ``wine`` on PATH, then platform
+    locations (macOS Wine/Heroic bundles or Linux Proton runtimes). A Wine
+    the user names must be usable; unfit does not fall back to another one.
+
+    Args:
+        explicit: The ``--wine`` argument, if given.
+
+    Returns:
+        An executable Wine binary.
+
+    Raises:
+        UnfitError: If nothing usable is found or a named Wine is not an
+            executable file.
     """
     env_wine = os.environ.get("UNFIT_WINE")
     chosen = explicit or (Path(env_wine) if env_wine else None)
@@ -934,7 +952,18 @@ def detect_wine(explicit: Path | None) -> Path:
             "no wine found. Install Wine with WoW64 support, or point unfit at one "
             "with --wine / $UNFIT_WINE (a Proton build works too)."
         )
+    return wine
 
+
+def check_wine(wine: Path) -> None:
+    """Confirm that Wine starts, and log its version.
+
+    Args:
+        wine: The Wine binary.
+
+    Raises:
+        UnfitError: When ``wine --version`` fails or hangs.
+    """
     try:
         result = subprocess.run(
             [str(wine), "--version"],
@@ -958,7 +987,6 @@ def detect_wine(explicit: Path | None) -> Path:
             )
         raise UnfitError(f"{wine} does not run: {detail}")
     LOGGER.info("using %s (%s)", wine, result.stdout.strip())
-    return wine
 
 
 def sha256_file(path: Path) -> str:
@@ -6179,6 +6207,446 @@ def run_finish(dest: Path, wine: Path, bar: ProgressBar, steps: FinishSteps) -> 
     return code
 
 
+# --- sandbox -------------------------------------------------------------------
+
+SANDBOX_MARKER = "UNFIT_SANDBOXED"
+SANDBOX_SYSTEM_DIRS = (Path("/usr"), Path("/etc"))
+SANDBOX_SYSTEM_LINKS = ("bin", "sbin", "lib", "lib32", "lib64", "libx32")
+# Read when present: CPU topology for thread counts, and the font cache.
+SANDBOX_OPTIONAL_DIRS = ("/sys/devices/system/cpu", "/var/cache/fontconfig")
+SANDBOX_VARIABLES = frozenset(
+    {"PATH", "HOME", "USER", "LOGNAME", "LANG", "LANGUAGE", "TERM", "TZ", "NO_COLOR"}
+)
+SANDBOX_VARIABLE_PREFIXES = ("LC_", "WINE", "UNFIT_")
+SANDBOX_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+SANDBOX_PROBE_TIMEOUT = 30
+WINESERVER_TIMEOUT = 60
+
+
+@dataclasses.dataclass(frozen=True)
+class Mount:
+    """A host path shown inside the sandbox."""
+
+    source: Path
+    target: Path
+    writable: bool = False
+
+
+@dataclasses.dataclass(frozen=True)
+class SandboxPaths:
+    """The folders and programs one sandboxed run works with, all resolved."""
+
+    pack_dir: Path
+    dest: Path | None
+    wine: Path
+    extractor: Path
+
+
+@dataclasses.dataclass(frozen=True)
+class SandboxJob:
+    """A planned sandboxed run and what to clean up after it."""
+
+    command: tuple[str, ...]
+    staging: Path
+    created: Path | None
+
+
+def find_bwrap() -> Path | None:
+    """Find a bubblewrap that can create a sandbox here, warning when there is none.
+
+    Returns:
+        The ``bwrap`` binary, or None on macOS, when it is not installed, or
+        when the system does not allow it to create namespaces.
+    """
+    hint = "pass --no-sandbox to hide this warning"
+    if sys.platform != "linux":
+        LOGGER.warning("Wine runs without a sandbox on this system; %s", hint)
+        return None
+    found = shutil.which("bwrap")
+    if found is None:
+        LOGGER.warning(
+            "bubblewrap (bwrap) is not installed, so Wine runs without a sandbox; "
+            "install bubblewrap, or %s",
+            hint,
+        )
+        return None
+    try:
+        probe = subprocess.run(
+            [found, "--unshare-all", "--ro-bind", "/", "/", "true"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=SANDBOX_PROBE_TIMEOUT,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        LOGGER.warning("bwrap does not start (%s); Wine runs without a sandbox", error)
+        return None
+    if probe.returncode != 0:
+        LOGGER.warning(
+            "bwrap cannot create a sandbox here (%s); Wine runs without one; %s",
+            probe.stderr.strip() or f"exit code {probe.returncode}",
+            hint,
+        )
+        return None
+    return Path(found)
+
+
+def sandbox_paths(args: argparse.Namespace) -> SandboxPaths:
+    """Resolve what a run reads and writes, fetching the extractor if needed.
+
+    The sandbox has no network, so the extractor is downloaded first, also
+    for ``--finish``, which needs it only when it unpacks volumes again.
+
+    Args:
+        args: The parsed command line.
+
+    Returns:
+        The resolved paths.
+
+    Raises:
+        UnfitError: When Wine or the extractor cannot be found, or the
+            destination and the pack contain each other.
+    """
+    pack_dir = args.pack_dir.expanduser().resolve()
+    dest: Path | None = None
+    if args.dest is not None:
+        dest = args.dest.expanduser().resolve()
+    elif not args.finish and not args.list:
+        dest = (Path.home() / "Games" / derive_dest_name(pack_dir)).resolve()
+    if dest is not None:
+        check_separate(pack_dir, dest)
+    return SandboxPaths(
+        pack_dir=pack_dir,
+        dest=dest,
+        wine=locate_wine(args.wine).resolve(),
+        extractor=ensure_extractor(args.extractor).resolve(),
+    )
+
+
+def inner_arguments(args: argparse.Namespace, paths: SandboxPaths) -> list[str]:
+    """Rebuild the command line for the run inside the sandbox.
+
+    Paths are passed resolved, since the sandbox has no current folder from
+    outside and links into hidden folders would not resolve there.
+
+    Args:
+        args: The parsed command line.
+        paths: The resolved paths.
+
+    Returns:
+        Arguments for :func:`main`.
+    """
+    arguments = [str(paths.pack_dir)]
+    if args.dest is not None or not (args.finish or args.list):
+        arguments += ["--dest", str(paths.dest)]
+    arguments += ["--wine", str(paths.wine), "--extractor", str(paths.extractor)]
+    for name, value in vars(args).items():
+        if value is True:
+            arguments.append("--" + name.replace("_", "-"))
+    return arguments
+
+
+def wine_build_root(wine: Path) -> Path:
+    """Return the folder of a Wine build: the parent of its ``bin`` folder.
+
+    Args:
+        wine: The resolved Wine binary.
+
+    Returns:
+        The folder holding Wine's ``bin``, ``lib`` and ``share``.
+    """
+    return wine.parent.parent if wine.parent.name == "bin" else wine.parent
+
+
+def program_mount(name: str) -> Mount | None:
+    """Show a helper program from ``PATH`` where the run inside will look for it.
+
+    Args:
+        name: Program name, e.g. ``innoextract``.
+
+    Returns:
+        The mount, or None when the program is not installed.
+    """
+    found = shutil.which(name)
+    return Mount(Path(found).resolve(), Path(found)) if found else None
+
+
+def sandbox_mounts(paths: SandboxPaths, *, pack_writable: bool) -> list[Mount]:
+    """List the host paths the run needs besides the system folders.
+
+    Only the destination, the Wine prefix and unfit's state folder can be
+    written; the pack, Wine, the extractor and Python are read-only.
+
+    Args:
+        paths: The resolved paths.
+        pack_writable: The pack argument is the game folder (``--finish``
+            without ``--dest``).
+
+    Returns:
+        Mounts, parents before the folders inside them.
+    """
+    data = DATA_DIR.resolve()
+    state = STATE_DIR.resolve()
+    interpreter = Path(sys.executable).resolve()
+    mounts = [
+        Mount(paths.pack_dir, paths.pack_dir, writable=pack_writable),
+        Mount(data, data),
+        Mount(data / "wineprefix", data / "wineprefix", writable=True),
+        Mount(state, state, writable=True),
+        Mount(wine_build_root(paths.wine), wine_build_root(paths.wine)),
+        Mount(paths.extractor, paths.extractor),
+        Mount(Path(sys.base_prefix).resolve(), Path(sys.base_prefix).resolve()),
+        Mount(interpreter, interpreter),
+        Mount(Path(__file__).resolve(), Path(__file__).resolve()),
+    ]
+    if paths.dest is not None:
+        mounts.append(Mount(paths.dest, paths.dest, writable=True))
+    mounts += [
+        mount
+        for mount in (program_mount("innoextract"), program_mount("xdelta3"))
+        if mount is not None
+    ]
+    needed = [
+        mount
+        for mount in mounts
+        if mount.writable
+        or mount.source != mount.target
+        or not any(
+            mount.target.is_relative_to(system) for system in SANDBOX_SYSTEM_DIRS
+        )
+    ]
+    unique = list(dict.fromkeys(needed))
+    return sorted(unique, key=lambda mount: len(mount.target.parts))
+
+
+def sandbox_environment(data: Path, state: Path) -> list[tuple[str, str]]:
+    """Choose the variables the run inside sees; tokens and the like stay out.
+
+    Args:
+        data: unfit's data folder, resolved.
+        state: unfit's state folder, resolved.
+
+    Returns:
+        Name and value pairs.
+    """
+    chosen = {
+        name: value
+        for name, value in os.environ.items()
+        if name in SANDBOX_VARIABLES or name.startswith(SANDBOX_VARIABLE_PREFIXES)
+    }
+    chosen.update(
+        {
+            SANDBOX_MARKER: "1",
+            "UNFIT_DATA_DIR": str(data),
+            "UNFIT_STATE_DIR": str(state),
+            "XDG_RUNTIME_DIR": f"/run/user/{os.getuid()}",
+        }
+    )
+    chosen.pop("UNFIT_WINE", None)
+    chosen.pop("UNFIT_EXTRACTOR", None)
+    return sorted(chosen.items())
+
+
+def bwrap_command(bwrap: Path, mounts: Sequence[Mount]) -> list[str]:
+    """Build the bubblewrap options for a run without network or home folder.
+
+    The run gets new namespaces of every kind, its own session (so it cannot
+    type into the terminal), empty ``/tmp`` and home folders, and only the
+    system folders and ``mounts``.
+
+    Args:
+        bwrap: The ``bwrap`` binary.
+        mounts: What the run needs besides the system folders.
+
+    Returns:
+        The command up to the program to run.
+    """
+    command = [str(bwrap), "--unshare-all", "--die-with-parent", "--new-session"]
+    command += ["--as-pid-1", "--clearenv"]
+    for name, value in sandbox_environment(DATA_DIR.resolve(), STATE_DIR.resolve()):
+        command += ["--setenv", name, value]
+    for system in SANDBOX_SYSTEM_DIRS:
+        command += ["--ro-bind", str(system), str(system)]
+    for name in SANDBOX_SYSTEM_LINKS:
+        path = Path("/", name)
+        if path.is_symlink():
+            command += ["--symlink", os.readlink(path), str(path)]
+        elif path.is_dir():
+            command += ["--ro-bind", str(path), str(path)]
+    for optional in SANDBOX_OPTIONAL_DIRS:
+        command += ["--ro-bind-try", optional, optional]
+    command += ["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]
+    command += ["--dir", str(Path.home())]
+    command += ["--perms", "0700", "--dir", f"/run/user/{os.getuid()}"]
+    for mount in mounts:
+        option = "--bind" if mount.writable else "--ro-bind"
+        command += [option, str(mount.source), str(mount.target)]
+    return command
+
+
+def plan_sandbox(bwrap: Path, args: argparse.Namespace) -> SandboxJob:
+    """Prepare the folders a sandboxed run needs and build its command.
+
+    Folders that are mounted must exist, so the destination, the prefix and
+    a per-run staging folder are created here. The staging folder is shown
+    as unfit's staging folder inside, so runs never share one.
+
+    Args:
+        bwrap: The ``bwrap`` binary.
+        args: The parsed command line.
+
+    Returns:
+        The job.
+
+    Raises:
+        UnfitError: When the paths are unusable, see :func:`sandbox_paths`.
+        OSError: When a folder cannot be created.
+    """
+    paths = sandbox_paths(args)
+    created = None
+    if paths.dest is not None and not paths.dest.exists():
+        created = paths.dest
+        paths.dest.mkdir(parents=True)
+    (DATA_DIR / "wineprefix").mkdir(parents=True, exist_ok=True)
+    staging = STATE_DIR / "staging" / f"sandbox-{os.getpid()}"
+    if not remove_tree(staging):
+        raise UnfitError(f"cannot clear {staging}")
+    staging.mkdir(parents=True)
+    mounts = sandbox_mounts(paths, pack_writable=args.finish and args.dest is None)
+    mounts.append(Mount(staging.resolve(), STATE_DIR.resolve() / "staging", True))
+    command = [
+        *bwrap_command(bwrap, mounts),
+        "--",
+        str(Path(sys.executable).resolve()),
+        "-I",
+        str(Path(__file__).resolve()),
+        *inner_arguments(args, paths),
+    ]
+    return SandboxJob(tuple(command), staging, created)
+
+
+def run_in_sandbox(command: Sequence[str]) -> int:
+    """Run unfit inside bubblewrap and pass interrupts on to it.
+
+    bwrap itself ignores Ctrl+C, closing the terminal and SIGTERM, which
+    would otherwise end it and kill the run before it can clean up; this
+    process forwards them to the run instead and waits for it.
+
+    Args:
+        command: The bwrap command, see :func:`plan_sandbox`.
+
+    Returns:
+        The run's exit code; 128 plus the signal number when it was killed.
+
+    Raises:
+        UnfitError: When bwrap cannot set up the sandbox.
+    """
+    read_end, write_end = os.pipe()
+    child: list[int] = []
+    pending: list[int] = []
+
+    def forward(number: int, frame: object) -> None:
+        if child:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(child[0], number)
+        else:
+            pending.append(number)
+
+    previous = {number: signal.getsignal(number) for number in SANDBOX_SIGNALS}
+    try:
+        for number in SANDBOX_SIGNALS:
+            signal.signal(number, signal.SIG_IGN)
+        with subprocess.Popen(
+            [command[0], "--info-fd", str(write_end), *command[1:]],
+            pass_fds=(write_end,),
+        ) as process:
+            os.close(write_end)
+            for number in SANDBOX_SIGNALS:
+                signal.signal(number, forward)
+            with os.fdopen(read_end, encoding="utf-8", errors="replace") as info:
+                text = info.read()
+            with contextlib.suppress(ValueError, KeyError, TypeError):
+                child.append(int(json.loads(text)["child-pid"]))
+            if not child:
+                process.wait()
+                raise UnfitError(
+                    "bwrap could not set up the sandbox; pass --no-sandbox to run "
+                    "Wine without it"
+                )
+            for missed in pending[-1:]:
+                forward(missed, None)
+            code = process.wait()
+    finally:
+        for number, handler in previous.items():
+            signal.signal(number, handler)
+    return 128 - code if code < 0 else code
+
+
+def run_sandboxed(args: argparse.Namespace) -> int | None:
+    """Run this command again inside a bubblewrap sandbox, if it starts Wine.
+
+    The pack's programs run under Wine; in the sandbox they can write only
+    the destination, the Wine prefix and unfit's state folder, read nothing
+    of the home folder, and reach no network.
+
+    Args:
+        args: The parsed command line.
+
+    Returns:
+        The sandboxed run's exit code, or None when this process does the
+        work itself: with ``--no-sandbox``, for modes that do not start Wine,
+        inside the sandbox, or when no sandbox is available (warned).
+
+    Raises:
+        UnfitError: When the run cannot be prepared or bwrap fails.
+        OSError: When a folder cannot be created.
+    """
+    if args.no_sandbox or args.check or args.dry_run or os.environ.get(SANDBOX_MARKER):
+        return None
+    bwrap = find_bwrap()
+    if bwrap is None:
+        return None
+    job = plan_sandbox(bwrap, args)
+    try:
+        return run_in_sandbox(job.command)
+    finally:
+        remove_tree(job.staging)
+        if job.created is not None:
+            with contextlib.suppress(OSError):
+                job.created.rmdir()
+
+
+def wait_for_wineserver(wine: Path) -> None:
+    """Let Wine's server save the prefix before the sandbox ends.
+
+    When the run inside the sandbox ends, every process left in it is
+    killed, and wineserver writes the registry only when it exits.
+
+    Args:
+        wine: The Wine binary; its ``wineserver`` sits next to it.
+    """
+    server = wine.parent / "wineserver"
+    if not (server.is_file() and os.access(server, os.X_OK)):
+        return
+    try:
+        subprocess.run(
+            [str(server), "-w"],
+            env=wine_environment(),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=WINESERVER_TIMEOUT,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        LOGGER.warning(
+            "wineserver did not stop within %d s; the Wine prefix may miss changes",
+            WINESERVER_TIMEOUT,
+        )
+
+
 def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     """Parse command-line arguments.
 
@@ -6252,6 +6720,11 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser.add_argument("--extractor", type=Path, help="path to fitgirl-extractor.exe")
     parser.add_argument("--wine", type=Path, help="path to a wine binary")
     parser.add_argument(
+        "--no-sandbox",
+        action="store_true",
+        help="run Wine without the bubblewrap sandbox (and without warning)",
+    )
+    parser.add_argument(
         "--no-progress", action="store_true", help="disable progress rendering"
     )
     verbosity = parser.add_mutually_exclusive_group()
@@ -6294,6 +6767,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     bar = ProgressBar(enabled=not args.no_progress and sys.stderr.isatty())
 
     try:
+        sandboxed = run_sandboxed(args)
+        if sandboxed is not None:
+            return sandboxed
         if args.finish:
             source = args.pack_dir.expanduser().resolve()
             if args.dest is None:
@@ -6354,13 +6830,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     except KeyboardInterrupt:
         LOGGER.error("interrupted")
         return 130
+    finally:
+        if os.environ.get(SANDBOX_MARKER) and args.wine is not None:
+            wait_for_wineserver(args.wine)
 
 
 def interrupt_on_termination() -> None:
     """Turn SIGTERM and SIGHUP into KeyboardInterrupt so cleanup still runs.
 
     Without this, closing the terminal or ``kill`` ends unfit at once and the
-    Wine process group it started keeps running in its own session.
+    Wine process group it started keeps running in its own session. Inside
+    the sandbox, Ctrl+C arrives from the unfit outside, which starts bwrap
+    with it ignored, so it is turned back on.
     """
 
     def interrupt(signal_number: int, frame: object) -> None:
@@ -6368,6 +6849,8 @@ def interrupt_on_termination() -> None:
 
     for signal_number in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(signal_number, interrupt)
+    if os.environ.get(SANDBOX_MARKER):
+        signal.signal(signal.SIGINT, signal.default_int_handler)
 
 
 if __name__ == "__main__":

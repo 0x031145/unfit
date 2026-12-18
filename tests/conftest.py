@@ -11,6 +11,18 @@ import pytest
 import unfit
 
 
+@pytest.fixture(autouse=True)
+def run_in_process(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep unfit in the test process, out of bubblewrap.
+
+    Tests of the sandbox itself opt out with the ``real_sandbox`` marker.
+    """
+    if request.node.get_closest_marker("real_sandbox") is None:
+        monkeypatch.setattr(unfit, "run_sandboxed", lambda _args: None)
+
+
 @pytest.fixture
 def sandbox(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """Send unfit's data, prefix and log directories into the test folder."""
