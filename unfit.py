@@ -5245,7 +5245,7 @@ class ArcIniCatcher:
         Args:
             line: One line of extractor output.
         """
-        if self.text is not None or not line.lstrip().startswith(EXTRACTOR_UNPACKING):
+        if self.text is not None or not starts_volume(line):
             return
         with self._lock:
             if self.text is None:
@@ -5587,7 +5587,9 @@ THREAD_FILL_TOOL = "{tmp}\\fnr.exe"
 THREAD_FILL_ARGS = re.compile(r"^\s*([^\s\\/:]+)\s+(\w+)\s+([-+]?\d+)\s*$")
 EXTRACTOR_TOOLS = PurePosixPath(EXTRACTOR_WORK_DIR, "setup/tmp")
 EXTRACTOR_TEMP = PurePosixPath(EXTRACTOR_WORK_DIR, "tmp")
-EXTRACTOR_UNPACKING = "==> Unpacking "
+# The extractor announces each volume, but also the installer files it
+# unpacks first, before its tools folder exists.
+EXTRACTOR_VOLUME_START = re.compile(r"==> Unpacking (\S.*\.bin)\s*$", re.IGNORECASE)
 WORKER_RESULT = re.compile(r"^RESULT (-?\d+)$")
 
 
@@ -5677,6 +5679,19 @@ def apply_thread_fills(tools: Path, fills: Sequence[ThreadFill]) -> None:
         path.write_bytes(data)
 
 
+def starts_volume(line: str) -> bool:
+    """Tell whether an extractor line announces that a volume starts.
+
+    Args:
+        line: One line of extractor output.
+
+    Returns:
+        True for ``==> Unpacking NAME.bin``, False for every other line,
+        including ``==> Unpacking installer files from setup.exe``.
+    """
+    return EXTRACTOR_VOLUME_START.match(line.strip()) is not None
+
+
 class PreparedToolsCatcher:
     """Copy the extractor's prepared tools folder when the first volume starts.
 
@@ -5692,12 +5707,12 @@ class PreparedToolsCatcher:
         self.caught = False
 
     def on_line(self, line: str) -> None:
-        """Copy the folder on the extractor's first ``Unpacking`` line, once.
+        """Copy the folder when the extractor starts its first volume, once.
 
         Args:
             line: One line of extractor output.
         """
-        if self._tried or not line.lstrip().startswith(EXTRACTOR_UNPACKING):
+        if self._tried or not starts_volume(line):
             return
         self._tried = True
         try:

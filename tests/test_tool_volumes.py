@@ -37,7 +37,7 @@ def answer_unpacking_lines(sandbox: Path, monkeypatch: pytest.MonkeyPatch) -> No
         def answer(line: str) -> None:
             if on_line is not None:
                 on_line(line)
-            if line.lstrip().startswith(unfit.EXTRACTOR_UNPACKING):
+            if unfit.starts_volume(line):
                 handshake.touch()
 
         return original(command, log_path, on_line=answer, **options)
@@ -79,6 +79,7 @@ dest = Path(args[args.index("-d") + 1])
 only = [args[index + 1] for index, arg in enumerate(args) if arg == "--only"]
 volumes = only or ["fg-01.bin", "fg-02.bin"]
 
+print("==> Unpacking installer files from setup.exe", flush=True)
 work = dest / ".fgtmp/setup/tmp"
 work.mkdir(parents=True, exist_ok=True)
 (work / "arc.ini").write_text(
@@ -406,6 +407,7 @@ if args[1] == "--worker":
     raise SystemExit(0)
 
 dest = Path(args[args.index("-d") + 1])
+print("==> Unpacking installer files from setup.exe", flush=True)
 work = dest / ".fgtmp/setup/tmp"
 work.mkdir(parents=True, exist_ok=True)
 (work / "arc.ini").write_bytes(b"unpackcmd = bzip3.exe -dc -j fgrplc - -\r\n")
@@ -513,3 +515,16 @@ def test_thread_fills_write_the_cpu_count_plus_the_offset(
     assert (tmp_path / "ARC.INI").read_bytes() == b"a -j 7\r\nb 7\r\n"
     assert unfit.pending_fills(tmp_path, fills) == []
     assert too_low.value == "1"
+
+
+@pytest.mark.parametrize(
+    ("line", "starts"),
+    [
+        ("==> Unpacking fg-01.bin", True),
+        ("==> Unpacking fg-optional-german-vo.bin\n", True),
+        ("==> Unpacking installer files from setup.exe", False),
+        ("==> fg-01.bin: 5 files in 1156 s", False),
+    ],
+)
+def test_only_volume_lines_count_as_a_volume_starting(line: str, starts: bool) -> None:
+    assert unfit.starts_volume(line) is starts
