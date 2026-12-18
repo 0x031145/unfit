@@ -5197,16 +5197,36 @@ class ArcIniCatcher:
     """Copy arc.ini out of the extractor's work folder while it exists.
 
     fitgirl-extractor deletes its work folder when it exits, and arc.ini is
-    the only place that says which external tools the archives need.
+    the only place that says which external tools the archives need. The
+    extractor has written it before it starts the first volume, so that line
+    is the surest moment; polling covers output that never says so.
     """
 
     def __init__(self, dest: Path) -> None:
         """Watch ``dest`` for the extractor's arc.ini."""
         self._path = dest / EXTRACTOR_ARC_INI
         self._stop = threading.Event()
+        self._lock = threading.Lock()
         self._thread = threading.Thread(target=self._poll, daemon=True)
         self._previous: str | None = None
         self.text: str | None = None
+
+    def on_line(self, line: str) -> None:
+        """Keep arc.ini when the extractor starts unpacking a volume.
+
+        Args:
+            line: One line of extractor output.
+        """
+        if self.text is not None or not line.lstrip().startswith(EXTRACTOR_UNPACKING):
+            return
+        with self._lock:
+            if self.text is None:
+                with contextlib.suppress(OSError):
+                    self.text = (
+                        self._path.read_text(encoding="utf-8", errors="replace") or None
+                    )
+        if self.text is not None:
+            self._stop.set()
 
     def __enter__(self) -> ArcIniCatcher:
         """Start watching."""
@@ -5225,16 +5245,19 @@ class ArcIniCatcher:
 
     def _grab(self) -> bool:
         """Keep the file once two reads in a row agree (it is fully written)."""
-        try:
-            text = self._path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            self._previous = None
+        with self._lock:
+            if self.text is not None:
+                return True
+            try:
+                text = self._path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                self._previous = None
+                return False
+            if text and text == self._previous:
+                self.text = text
+                return True
+            self._previous = text
             return False
-        if text and text == self._previous:
-            self.text = text
-            return True
-        self._previous = text
-        return False
 
 
 def collect_failed_volume(line: str, failed: list[str]) -> None:
@@ -5934,11 +5957,16 @@ def unpack_volumes(session: ExtractSession) -> int:
     failed: list[str] = []
     held = STATE_DIR / "staging" / f"{os.getpid()}-installer-tools"
     tools_catcher = PreparedToolsCatcher(dest, held)
-    observer = tools_catcher.on_line if session.thread_fills else None
     if not remove_tree(held):
         raise UnfitError(f"cannot clear {held}")
     try:
         with ArcIniCatcher(dest) as catcher:
+
+            def observer(line: str) -> None:
+                catcher.on_line(line)
+                if session.thread_fills:
+                    tools_catcher.on_line(line)
+
             code = session.unpack(session.tools.extractor, (), failed, observer)
         text = catcher.text or ""
         tool_dirs = find_tool_dirs(dest, parse_arc_tool_dirs(text)) if text else []

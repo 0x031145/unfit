@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from collections.abc import Callable, Sequence
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -13,6 +14,36 @@ import unfit
 pytestmark = pytest.mark.skipif(
     os.name != "posix", reason="the fake wine binary is a POSIX script"
 )
+
+
+@pytest.fixture(autouse=True)
+def answer_unpacking_lines(sandbox: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Let the fake extractor go on only after unfit has handled each volume line.
+
+    The real extractor spends minutes on a volume after announcing it; the
+    fake would otherwise delete its work folder before unfit looks into it.
+    """
+    handshake = sandbox / "handshake"
+    monkeypatch.setenv("FAKE_WINE_HANDSHAKE", str(handshake))
+    original = unfit.run_streaming
+
+    def run_streaming(
+        command: Sequence[str],
+        log_path: Path,
+        *,
+        on_line: Callable[[str], None] | None = None,
+        **options: Any,
+    ) -> int:
+        def answer(line: str) -> None:
+            if on_line is not None:
+                on_line(line)
+            if line.lstrip().startswith(unfit.EXTRACTOR_UNPACKING):
+                handshake.touch()
+
+        return original(command, log_path, on_line=answer, **options)
+
+    monkeypatch.setattr(unfit, "run_streaming", run_streaming)
+
 
 # Stand-in for wine + fitgirl-extractor, shaped like a repack
 # whose fg-02.bin holds tools\xtool.exe, and fg-01.bin can only be unpacked
@@ -25,6 +56,16 @@ import shutil
 import sys
 import time
 from pathlib import Path
+
+
+# Announce a volume, then wait until unfit has handled the line.
+def started(volume):
+    print(f"==> Unpacking {volume}", flush=True)
+    handshake = Path(os.environ["FAKE_WINE_HANDSHAKE"])
+    deadline = time.monotonic() + 10
+    while not handshake.exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    handshake.unlink(missing_ok=True)
 
 args = sys.argv[1:]
 if args == ["--version"]:
@@ -45,11 +86,10 @@ work.mkdir(parents=True, exist_ok=True)
     "header    = 0\r\n"
     "unpackcmd = tools\\xtool.exe decode -t100p - - <stdin> <stdout>\r\n"
 )
-time.sleep(1.0)
 
 code = 0
 for volume in volumes:
-    print(f"==> Unpacking {volume}")
+    started(volume)
     if volume == "fg-02.bin":
         (dest / "tools").mkdir(exist_ok=True)
         (dest / "tools/xtool.exe").write_bytes(b"tool")
@@ -311,7 +351,7 @@ def test_retry_diagnostics_when_manifest_matches(
         f"reported failures: {reported}"
     ) in output.err
     assert "extraction failed (status 1)" in output.err
-    assert "still failing with the installer tools" not in output.err
+    assert output.out.count("retrying fg-01.bin with the installer tools") == 1
 
 
 # Stand-in for wine + fitgirl-extractor, shaped like a repack whose install
@@ -320,10 +360,21 @@ def test_retry_diagnostics_when_manifest_matches(
 # a retry through the worker mode with a filled copy of its tools succeeds.
 FAKE_WINE_FILL = r"""#!/usr/bin/env python3
 import hashlib
+import os
 import shutil
 import sys
 import time
 from pathlib import Path
+
+
+# Announce a volume, then wait until unfit has handled the line.
+def started(volume):
+    print(f"==> Unpacking {volume}", flush=True)
+    handshake = Path(os.environ["FAKE_WINE_HANDSHAKE"])
+    deadline = time.monotonic() + 10
+    while not handshake.exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    handshake.unlink(missing_ok=True)
 
 def unix(path):
     return Path(path[2:].replace("\\", "/"))
@@ -361,8 +412,7 @@ work.mkdir(parents=True, exist_ok=True)
 (work / "CLS-x.dll").write_bytes(b"patched")
 code = 0
 for volume in ["fg-01.bin", "fg-02.bin"]:
-    print(f"==> Unpacking {volume}", flush=True)
-    time.sleep(0.5)
+    started(volume)
     if volume == "fg-01.bin":
         (dest / "game.pak").write_bytes(b"half")
         print(f"WARNING: {volume} failed (result -1): archive data corrupted")
