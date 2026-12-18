@@ -207,6 +207,24 @@ list as game files), was unpacked, it:
 3. removes `.unfit-tools/` and, once everything unpacked, the tool folders
    and programs from the game folder, where the installer never puts them.
 
+### Thread counts in arc.ini
+
+Before unpacking, some install scripts run `{tmp}\fnr.exe arc.ini fgrplc -1`,
+which writes the number of CPU threads minus one over every `fgrplc` in
+`arc.ini`, for example in `unpackcmd = bzip3.exe -dc -j fgrplc - -`. The
+extractor fills in only `{app}`, `{tmp}` and `{src}`, so a volume that needs
+such a decompressor fails with `archive data corrupted (decompression fails)`
+(the next stage, e.g. srep, then reports `Not an SREP compressed file`).
+
+When the install script runs `fnr.exe` like that, `unfit` copies the
+extractor's prepared tools folder (`DEST/.fgtmp/setup/tmp`) as soon as the
+first volume starts. If volumes fail and a token is still in its file, it
+puts the copy back where the extractor had it, fills in the count as
+`fnr.exe` does, and unpacks each failed volume again with the extractor's
+`--worker` mode, which runs `unarc.dll` on one archive with a given tools
+folder and `arc.ini`. That mode is internal to fitgirl-extractor; `unfit`
+uses the pinned version only.
+
 ### Post-install scripts
 
 Some repacks store data in a smaller form and rebuild it after unpacking, with
@@ -239,9 +257,11 @@ Anything else (other programs, wildcards, absolute paths, `..`) stops the
 replay **before** anything runs, and the files stay as unpacked. The scripts
 never name their working folder, so `unfit` uses the one folder that holds
 every input a chain reads (names match case-insensitively, as on Windows).
-Two candidate folders count as an error. The scripts and tools in `work\` are
-kept, so `unfit --finish DIR` can replay them on a folder that was unpacked
-earlier. Chains whose inputs are already gone count as skipped.
+Two candidate folders count as an error. Chains whose inputs are already gone
+count as skipped. The scripts and tools in `work\` stay until the game
+verifies clean (`0 bad, 0 missing`), so `unfit --finish DIR` can replay them
+after a failure; then the folder is removed, as the installer removes its
+temp folder (it stays if `fitgirl.md5` lists a file in it).
 
 If a chain fails, the run stops. Files that chain had deleted stay in
 `DIR/.unfit-trash/`, and later scripts do not run.
@@ -316,8 +336,9 @@ Wildcards are accepted only in the last part of the files `del` removes,
 `copy` reads and `move` moves into a folder, so they stay inside `FOLDER`.
 Inno constants, `..`, absolute paths or other programs in `ARGS` stop the
 replay before anything runs. Tools that only work on the installer's temp
-files (e.g. `fnr.exe` rewriting `arc.ini`) are not replayed; other tools
-and commands run in the game folder are reported.
+files are not replayed (`fnr.exe`, see
+[Thread counts in arc.ini](#thread-counts-in-arcini)); other tools and
+commands run in the game folder are reported.
 
 A helper comes from `setup.exe` when the installer carries it, otherwise from
 the pack's `work` folder (`{tmp}\work\fgpack.exe`, unpacked from a volume).
@@ -357,6 +378,9 @@ left. When the commands after two or more volumes read the same file and it
 is still there, `unfit` unpacks each of those volumes again, the same way as
 an archive, right before its commands. The commands of such a volume that is
 not in the pack are skipped.
+
+Once the game verifies clean, the folders of the `{tmp}` volumes are removed
+from the game folder, like the `work` folder above.
 
 `unfit --finish DIR` alone cannot read the installer; use
 `unfit --finish PACK_DIR -d DIR` on a folder unpacked by an older unfit.

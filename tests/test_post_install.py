@@ -179,10 +179,11 @@ def test_finish_replays_the_scripts(
     assert not (dest / "Game/placeholder.pak").exists()
     assert sorted(path.name for path in media.iterdir()) == ["B.vid", "a.vid"]
     assert not (dest / unfit.TRASH_DIR).exists()
-    assert (dest / "work/work/build01.bat").is_file()
+    assert not (dest / "work").exists(), "the verified game needs no work folder"
     assert "5 command chain(s) ran" in output
     assert "skipped" not in output
     assert "3 ok, 0 bad, 0 missing" in output
+    assert "removed the installer's temp folder(s) work" in output
 
 
 def test_finish_twice_skips_what_already_ran(
@@ -196,8 +197,21 @@ def test_finish_twice_skips_what_already_ran(
     output = capsys.readouterr().out
 
     assert code == 0, output
-    assert "2 command chain(s) ran, 3 skipped" in output
+    assert "post-install: replaying" not in output
     assert "3 ok, 0 bad, 0 missing" in output
+
+
+def test_a_failed_check_keeps_the_work_folder(
+    tmp_path: Path, fake_wine: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    dest = build_unpacked(tmp_path)
+    with (dest / "_Redist/fitgirl.md5").open("a") as manifest:
+        manifest.write(f"{md5(b'')} *..\\Game\\missing.pak\n")
+
+    code = finish(dest, fake_wine)
+
+    assert code == 1, capsys.readouterr().out
+    assert (dest / "work/work/build01.bat").is_file()
 
 
 @pytest.mark.parametrize(
