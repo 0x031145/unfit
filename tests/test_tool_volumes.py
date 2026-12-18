@@ -282,3 +282,154 @@ def test_retry_diagnostics_when_manifest_matches(
     ) in output.err
     assert "extraction failed (status 1)" in output.err
     assert "still failing with the installer tools" not in output.err
+
+
+# Stand-in for wine + fitgirl-extractor, shaped like a repack whose install
+# script fills a thread count into arc.ini: fg-01.bin only unpacks with an
+# arc.ini that has no "fgrplc" left, which the extractor never fills, so only
+# a retry through the worker mode with a filled copy of its tools succeeds.
+FAKE_WINE_FILL = r"""#!/usr/bin/env python3
+import hashlib
+import shutil
+import sys
+import time
+from pathlib import Path
+
+def unix(path):
+    return Path(path[2:].replace("\\", "/"))
+
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("wine-11.0 (fake)")
+    raise SystemExit(0)
+if args[0] == "winepath.exe":
+    print("Z:" + args[2].replace("/", "\\"))
+    raise SystemExit(0)
+if "--list" in args:
+    print("    1 files, 1 MB unpacked, 1 MB packed")
+    raise SystemExit(0)
+
+if args[1] == "--worker":
+    tools, archive = unix(args[2]), unix(args[4])
+    dest = unix(next(arg[3:] for arg in args if arg.startswith("-dp")))
+    config = unix(next(arg[4:] for arg in args if arg.startswith("-cfg")))
+    assert config.parent == tools and (tools / "CLS-x.dll").read_bytes() == b"patched"
+    assert unix(next(arg[2:] for arg in args if arg.startswith("-w"))).is_dir()
+    if b"fgrplc" in config.read_bytes() or archive.name != "fg-01.bin":
+        print("ERROR archive data corrupted (decompression fails)")
+        print("RESULT -1")
+        raise SystemExit(0)
+    (dest / "game.pak").write_bytes(b"game data")
+    print("FILE 9 game.pak")
+    print("RESULT 0")
+    raise SystemExit(0)
+
+dest = Path(args[args.index("-d") + 1])
+work = dest / ".fgtmp/setup/tmp"
+work.mkdir(parents=True, exist_ok=True)
+(work / "arc.ini").write_bytes(b"unpackcmd = bzip3.exe -dc -j fgrplc - -\r\n")
+(work / "CLS-x.dll").write_bytes(b"patched")
+code = 0
+for volume in ["fg-01.bin", "fg-02.bin"]:
+    print(f"==> Unpacking {volume}", flush=True)
+    time.sleep(0.5)
+    if volume == "fg-01.bin":
+        (dest / "game.pak").write_bytes(b"half")
+        print(f"WARNING: {volume} failed (result -1): archive data corrupted")
+        code = 1
+    else:
+        print(f"==> {volume}: 1 files in 0 s")
+redist = dest / "_Redist"
+redist.mkdir(exist_ok=True)
+digest = hashlib.md5(b"game data").hexdigest()
+(redist / "fitgirl.md5").write_text(f"{digest} *..\\game.pak\n")
+shutil.rmtree(dest / ".fgtmp")
+raise SystemExit(code)
+"""
+
+FILL_LITERALS = ["{tmp}\\", "/C ", "{tmp}\\fnr.exe", " arc.ini fgrplc -1", "{cmd}"]
+
+
+def test_failed_volume_is_retried_with_the_thread_count_filled_in(
+    sandbox: Path,
+    make_pack: Callable[[str, Sequence[str]], Path],
+    make_wine: Callable[[str], Path],
+    extractor_stub: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    fills = tuple(unfit.parse_thread_fills(FILL_LITERALS))
+    monkeypatch.setattr(unfit, "read_thread_fills", lambda _setup: fills)
+    run = make_runner(make_pack, make_wine, extractor_stub, FAKE_WINE_FILL)
+    dest = sandbox / "game"
+
+    code = run(dest)
+    output = capsys.readouterr().out
+
+    assert code == 0, output
+    assert "retrying fg-01.bin with fgrplc in arc.ini filled in" in output
+    assert "==> fg-01.bin: 1 files" in output
+    assert (dest / "game.pak").read_bytes() == b"game data"
+    assert not (dest / unfit.EXTRACTOR_WORK_DIR).exists()
+    assert not list((sandbox / "state/staging").glob("*")), "the copy is removed"
+    assert "1 ok, 0 bad, 0 missing" in output
+
+
+def test_a_failing_worker_retry_fails_the_run(
+    sandbox: Path,
+    make_pack: Callable[[str, Sequence[str]], Path],
+    make_wine: Callable[[str], Path],
+    extractor_stub: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    fills = (unfit.ThreadFill("arc.ini", "notthere", -1),)
+    other = (unfit.ThreadFill("arc.ini", "fgrplc", 0), *fills)
+    monkeypatch.setattr(unfit, "read_thread_fills", lambda _setup: other)
+    script = FAKE_WINE_FILL.replace('archive.name != "fg-01.bin"', "True")
+    run = make_runner(make_pack, make_wine, extractor_stub, script)
+
+    code = run(sandbox / "game")
+    errors = capsys.readouterr().err
+
+    assert code == 1
+    assert "retry for fg-01.bin: worker exit code 0, result -1" in errors
+    assert "archive data corrupted" in errors
+    assert not (sandbox / "game" / unfit.EXTRACTOR_WORK_DIR).exists()
+
+
+def test_parse_thread_fills_reads_fnr_calls_in_the_temp_folder() -> None:
+    literals = [
+        *FILL_LITERALS,
+        "{app}\\",
+        "/C ",
+        "{tmp}\\fnr.exe",
+        " arc.ini other 2",
+        "{cmd}",
+        "{tmp}\\",
+        "/C ",
+        "{tmp}\\fnr.exe",
+        " ..\\arc.ini fgrplc 1",
+        "{cmd}",
+    ]
+
+    fills = unfit.parse_thread_fills(literals)
+
+    assert fills == [unfit.ThreadFill("arc.ini", "fgrplc", -1)]
+
+
+def test_thread_fills_write_the_cpu_count_plus_the_offset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(os, "cpu_count", lambda: 8)
+    (tmp_path / "ARC.INI").write_bytes(b"a -j fgrplc\r\nb fgrplc\r\n")
+    fills = [unfit.ThreadFill("arc.ini", "fgrplc", -1)]
+    too_low = unfit.ThreadFill("arc.ini", "fgrplc", -20)
+
+    pending = unfit.pending_fills(tmp_path, fills)
+    unfit.apply_thread_fills(tmp_path, pending)
+
+    assert pending == fills
+    assert (tmp_path / "ARC.INI").read_bytes() == b"a -j 7\r\nb 7\r\n"
+    assert unfit.pending_fills(tmp_path, fills) == []
+    assert too_low.value == "1"

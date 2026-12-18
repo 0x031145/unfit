@@ -1038,7 +1038,8 @@ def test_finish_unpacks_each_voice_volume_before_its_patch(
     assert (dest / "Data/b.stream").read_bytes() == b"b"
     assert "fg-optional-c-vo.bin is not in the pack, skipped" in output
     assert "unpacked fg-optional-a-vo.bin again into ., 1 file(s)" in output
-    assert sorted(path.name for path in dest.iterdir()) == ["Data", "_Redist", "mover"]
+    assert sorted(path.name for path in dest.iterdir()) == ["Data", "_Redist"]
+    assert "removed the installer's temp folder(s) mover" in output
     assert "3 ok, 0 bad, 0 missing" in output
 
 
