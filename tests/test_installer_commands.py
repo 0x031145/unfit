@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import lzma
 import os
 import shutil
 import struct
+import zipfile
 import zlib
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -20,10 +22,17 @@ pytestmark = pytest.mark.skipif(
 )
 
 # Stand-in for wine: x5.exe behaves like hpatchz (NEW = OLD + DIFF, refusing
-# to overwrite NEW), x2n.exe appends DATA and MAP to TARGET in place, and
-# winepath maps Linux paths to drive Z:.
+# to overwrite NEW), x5n.exe writes the NAME=TEXT lines of DIFF as files into
+# folder NEW (a copy of OLD), x2n.exe appends DATA and MAP to TARGET in place,
+# x2.exe appends PATCH to TARGET in place, fgpack.exe -w -r appends the files
+# of a folder to an archive in place,
+# builder.exe joins TARGET.sml, TARGET.map and inner\*, the extractor unpacks
+# each *.bin (a zip here) and copies an installer file, as the real one does,
+# and winepath maps Linux paths to drive Z:.
 FAKE_WINE = r"""#!/usr/bin/env python3
+import shutil
 import sys
+import zipfile
 from pathlib import Path
 
 def unix(path):
@@ -50,20 +59,61 @@ elif tool == "x5.exe":
         print("out file already exists")
         raise SystemExit(1)
     new.write_bytes(old.read_bytes() + diff.read_bytes())
+elif tool == "x5n.exe":
+    old, diff, new = operands
+    if new.exists() and new != old and "-f" not in args:
+        print("out dir already exists")
+        raise SystemExit(1)
+    if new != old:
+        shutil.copytree(old, new, ignore=shutil.ignore_patterns(diff.name, new.name))
+    for line in diff.read_text().splitlines():
+        name, _, content = line.partition("=")
+        (new / name).write_text(content)
 elif tool == "x2n.exe":
     target, data, index = operands
     with target.open("ab") as handle:
         handle.write(data.read_bytes() + index.read_bytes())
+elif tool == "x2.exe":
+    target, patch = operands
+    if patch.read_bytes() == b"BAD":
+        print("x2: bad patch")
+        raise SystemExit(2)
+    target.write_bytes(target.read_bytes() + patch.read_bytes())
+elif tool == "fgpack.exe":
+    script, archive, folder = operands
+    files = sorted(path for path in folder.rglob("*") if path.is_file())
+    archive.write_bytes(archive.read_bytes() + b"".join(p.read_bytes() for p in files))
+elif tool == "builder.exe":
+    (target,) = operands
+    pieces = sorted((Path.cwd() / "inner").iterdir())
+    parts = [Path(f"{target}.sml"), Path(f"{target}.map"), *pieces]
+    target.write_bytes(b"".join(part.read_bytes() for part in parts))
+elif tool == "fitgirl-extractor.exe":
+    staging, dest = Path(args[1]), Path(args[args.index("-d") + 1])
+    for volume in sorted(staging.glob("*.bin")):
+        with zipfile.ZipFile(volume.resolve()) as archive:
+            archive.extractall(dest)
+    (dest / "_Redist").mkdir(parents=True, exist_ok=True)
+    (dest / "_Redist/Speech.addon").write_bytes(b"installer copy")
+    (dest / ".fgtmp").mkdir(exist_ok=True)
+    (dest / ".fgtmp/arc.ini").write_text("work file")
 else:
     raise SystemExit(f"unexpected tool {tool}")
 """
 
-# Stand-in for innoextract: writes a stub for every --include into --output-dir.
+# Stand-in for innoextract: writes a stub for every --include into --output-dir,
+# and lists a few entries for --list.
 FAKE_INNOEXTRACT = r"""#!/usr/bin/env python3
 import sys
 from pathlib import Path
 
 args = sys.argv[1:]
+if "--list" in args:
+    for name in ("x5.exe", "x5n.exe", "x2n.exe", "x2.exe"):
+        print(f' - "tmp/{name}" [temp]')
+    print(' - "tmp/_Redist/builder.exe"')
+    print(' - "app/_Redist/Speech.addon"')
+    raise SystemExit(0)
 output = Path(args[args.index("--output-dir") + 1])
 for position, argument in enumerate(args):
     if argument == "--include":
@@ -213,8 +263,17 @@ def test_header_literals_round_trip(tmp_path: Path) -> None:
     assert literals == SCRIPT
 
 
+def tool_commands(literals: Sequence[str]) -> list[unfit.InstallerCommand]:
+    """Parse ``literals`` and return the actions, which must all be commands."""
+    actions, _ = unfit.parse_installer_commands(literals)
+    commands = [item for item in actions if isinstance(item, unfit.InstallerCommand)]
+    assert len(commands) == len(actions), "no archive actions expected"
+    return commands
+
+
 def test_parse_finds_the_commands_in_order() -> None:
-    commands, others = unfit.parse_installer_commands(SCRIPT)
+    commands = tool_commands(SCRIPT)
+    _, others = unfit.parse_installer_commands(SCRIPT)
 
     assert [command.workdir for command in commands] == ["Game\\Paks"] * 3
     assert [command.chain.steps[0].tool for command in commands] == [
@@ -425,3 +484,533 @@ def test_hpatch_operands_skip_memory_options() -> None:
         "diff",
         "new",
     )
+
+
+# An install script that rebuilds sound banks, unpacks a speech archive into
+# its own folder, then tidies up: the shapes beyond x5.exe/x2n.exe.
+AUDIO = "{app}\\Game\\Audio\\"
+UNARC = ["{app}\\temp-fitgirl\\", "{tmp}\\arc.ini", "{tmp}\\unarc.dll"]
+AUDIO_SCRIPT = [
+    AUDIO,
+    "/C ",
+    "{tmp}\\_Redist\\builder.exe",
+    " Music.bnk&&del Music.bnk.map&&del Music.bnk.sml&&rd /q /s inner",
+    "{cmd}",
+    *UNARC,
+    AUDIO,
+    "{src}\\fg-selective-speech.bin",
+    "{app}\\temp-fitgirl",
+    *UNARC,
+    "{app}\\Game\\Audio\\Speech\\",
+    "{app}\\Game\\Audio\\Speech.fgpack",
+    "{app}\\temp-fitgirl",
+    AUDIO,
+    "/C ",
+    "del *.fgpack",
+    "{cmd}",
+    "{app}\\_Redist\\",
+    "/C ",
+    "copy /b fitgirl.md5+*.addon&&del *.addon",
+    "{cmd}",
+    "{app}\\Config\\",
+    "/C ",
+    "move Extra.new Extra.txt",
+    "{cmd}",
+]
+BANK = b"SML" + b"MAP" + b"PIECE1" + b"PIECE2"
+SPEECH = {"line1.wem": b"hello", "sub/line2.wem": b"bye"}
+EXTRA = b"1=Extra content"
+
+
+def zip_bytes(files: dict[str, bytes]) -> bytes:
+    """Return a zip archive holding ``files``, the fake extractor's volume format."""
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        for name, data in files.items():
+            archive.writestr(name, data)
+    return buffer.getvalue()
+
+
+def make_audio_unpacked(root: Path) -> Path:
+    """An unpacked folder before the audio script's post-install steps."""
+    dest = root / "game"
+    audio = dest / "Game/Audio"
+    write(audio / "Music.bnk.sml", b"SML")
+    write(audio / "Music.bnk.map", b"MAP")
+    write(audio / "inner/0001.fga", b"PIECE1")
+    write(audio / "inner/0002.fga", b"PIECE2")
+    write(audio / "Speech.fgpack", zip_bytes(SPEECH))
+    write(audio / "000.fgpack", b"patch base")
+    write(dest / "Config/Extra.new", EXTRA)
+    write(dest / "Config/Extra.txt", b"")
+    manifest = (
+        f"{md5(BANK)} *..\\Game\\Audio\\Music.bnk\r\n"
+        f"{md5(EXTRA)} *..\\Config\\Extra.txt\r\n"
+    )
+    write(dest / "_Redist/fitgirl.md5", manifest.encode())
+    addon = "".join(
+        f"{md5(data)} *..\\Game\\Audio\\Speech\\{name.replace('/', chr(92))}\r\n"
+        for name, data in SPEECH.items()
+    )
+    write(dest / "_Redist/Speech.addon", addon.encode())
+    return dest
+
+
+def finish_audio(
+    pack: Path, dest: Path, wine: Path, extractor: Path, *extra: str
+) -> int:
+    """Run ``unfit --finish PACK -d DEST`` with a given extractor."""
+    return finish(pack, dest, wine, "--extractor", str(extractor), *extra)
+
+
+def test_parse_reads_builder_archives_and_shell_commands() -> None:
+    actions, others = unfit.parse_installer_commands(AUDIO_SCRIPT)
+
+    builder, volume, speech, delete, merge, rename = actions
+    assert volume == unfit.VolumeUnpack(
+        "setup.exe fg-selective-speech.bin", "fg-selective-speech.bin", "Game\\Audio"
+    )
+    assert isinstance(builder, unfit.InstallerCommand)
+    assert builder.workdir == "Game\\Audio"
+    assert builder.chain.steps == (
+        unfit.Step("builder.exe", ("Music.bnk",), "_Redist\\builder.exe"),
+        unfit.Step("del", ("Music.bnk.map",)),
+        unfit.Step("del", ("Music.bnk.sml",)),
+        unfit.Step("rd", ("inner",)),
+    )
+    assert speech == unfit.ArchiveUnpack(
+        "setup.exe command 2", "Game\\Audio\\Speech.fgpack", "Game\\Audio\\Speech"
+    ), "the volume unpacked from {src} is the extractor's job"
+    assert isinstance(delete, unfit.InstallerCommand)
+    assert delete.chain.steps == (unfit.Step("del", ("*.fgpack",)),)
+    assert isinstance(merge, unfit.InstallerCommand)
+    assert merge.workdir == "_Redist"
+    assert merge.chain.steps == (
+        unfit.Step("copy", ("fitgirl.md5", "*.addon", "fitgirl.md5")),
+        unfit.Step("del", ("*.addon",)),
+    )
+    assert isinstance(rename, unfit.InstallerCommand)
+    assert rename.chain.steps == (unfit.Step("move", ("Extra.new", "Extra.txt")),)
+    assert others == []
+
+
+def test_parse_reports_shell_commands_it_does_not_replay() -> None:
+    literals = [
+        AUDIO,
+        "/C ",
+        "ren a.txt b.txt",
+        "{cmd}",
+        "{tmp}\\",
+        "/C ",
+        "x",
+        "{cmd}",
+    ]
+
+    actions, others = unfit.parse_installer_commands(literals)
+
+    assert actions == []
+    assert others == ["ren a.txt b.txt"], "commands in {tmp} are not reported"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "del ..\\outside.txt",
+        "del sub*\\file.txt",
+        "move a.txt *.txt",
+        "copy /a a.txt+b.txt c.txt",
+        "copy a.txt",
+        "rd /q /s *",
+    ],
+)
+def test_unsafe_shell_commands_are_rejected(command: str) -> None:
+    literals = [AUDIO, "/C ", command, "{cmd}"]
+
+    with pytest.raises(unfit.UnfitError, match="setup.exe command 1"):
+        unfit.parse_installer_commands(literals)
+
+
+def test_finish_rebuilds_banks_unpacks_archives_and_tidies_up(
+    tmp_path: Path,
+    fake_wine: Path,
+    extractor_stub: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    pack, dest = make_pack(tmp_path, AUDIO_SCRIPT), make_audio_unpacked(tmp_path)
+
+    code = finish_audio(pack, dest, fake_wine, extractor_stub)
+    output = capsys.readouterr().out
+
+    assert code == 0, output
+    audio = dest / "Game/Audio"
+    assert (audio / "Music.bnk").read_bytes() == BANK
+    assert sorted(path.name for path in audio.iterdir()) == ["Music.bnk", "Speech"]
+    for name, data in SPEECH.items():
+        assert (audio / "Speech" / name).read_bytes() == data
+    assert not (audio / "Speech/_Redist").exists(), "installer files are left out"
+    assert sorted(path.name for path in (dest / "_Redist").iterdir()) == ["fitgirl.md5"]
+    assert (dest / "Config/Extra.txt").read_bytes() == EXTRA
+    assert not (dest / "Config/Extra.new").exists()
+    for scratch in (unfit.ARCHIVE_SCRATCH_DIR, unfit.TOOL_STAGING_DIR, unfit.TRASH_DIR):
+        assert not (dest / scratch).exists()
+    assert "replaying 5 command(s) from setup.exe" in output
+    assert "unpacked Speech.fgpack, 2 file(s) into Game\\Audio\\Speech" in output
+    assert "5 command chain(s) ran" in output
+    assert "4 ok, 0 bad, 0 missing" in output
+
+
+def test_finish_twice_skips_the_audio_steps(
+    tmp_path: Path,
+    fake_wine: Path,
+    extractor_stub: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    pack, dest = make_pack(tmp_path, AUDIO_SCRIPT), make_audio_unpacked(tmp_path)
+    assert finish_audio(pack, dest, fake_wine, extractor_stub) == 0
+    capsys.readouterr()
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+
+    code = finish_audio(pack, dest, fake_wine, extractor_stub)
+    output = capsys.readouterr().out
+
+    assert code == 0, output
+    assert "0 command chain(s) ran, 5 skipped" in output
+    assert "4 ok, 0 bad, 0 missing" in output
+
+
+def test_a_missing_archive_is_skipped(
+    tmp_path: Path,
+    fake_wine: Path,
+    extractor_stub: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    pack, dest = make_pack(tmp_path, AUDIO_SCRIPT), make_audio_unpacked(tmp_path)
+    (dest / "Game/Audio/Speech.fgpack").unlink()
+
+    code = finish_audio(pack, dest, fake_wine, extractor_stub, "--skip-verify")
+    output = capsys.readouterr().out
+
+    assert code == 0, output
+    assert "4 command chain(s) ran, 1 skipped" in output
+    assert not (dest / "Game/Audio/Speech").exists()
+
+
+def test_an_archive_without_an_extractor_fails_before_unpacking(
+    tmp_path: Path, fake_wine: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    pack, dest = make_pack(tmp_path, AUDIO_SCRIPT), make_audio_unpacked(tmp_path)
+
+    code = unfit.run_post_install(dest, fake_wine, setup=pack / "setup.exe")
+
+    assert code == 1
+    assert "unpacking Game\\Audio\\Speech.fgpack needs fitgirl-extractor" in caplog.text
+    assert (dest / "Game/Audio/Speech.fgpack").is_file()
+    assert (dest / "Game/Audio/Music.bnk").is_file(), "earlier commands still ran"
+
+
+def copy_script(command: str) -> list[str]:
+    """A script with one ``copy`` (the ``{tmp}`` literal marks the string type)."""
+    return ["{tmp}\\", AUDIO, "/C ", command, "{cmd}"]
+
+
+def test_copy_joins_its_sources_into_the_target(
+    tmp_path: Path, fake_wine: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pack = make_pack(tmp_path, copy_script("copy /b a.txt+b*.txt c.txt"))
+    dest = tmp_path / "game"
+    write(dest / "Game/Audio/a.txt", b"A")
+    write(dest / "Game/Audio/b2.txt", b"B2")
+    write(dest / "Game/Audio/B1.txt", b"B1")
+
+    code = finish(pack, dest, fake_wine, "--skip-verify")
+
+    assert code == 0, capsys.readouterr().err
+    assert (dest / "Game/Audio/c.txt").read_bytes() == b"AB1B2"
+
+
+def test_copy_with_a_source_matching_nothing_fails(tmp_path: Path) -> None:
+    dest = tmp_path / "game"
+    write(dest / "Game/Audio/a.txt", b"A")
+    context = unfit.PostInstallContext(dest, dest, Path("wine"), Path("xdelta3"), "Z:")
+    runner = unfit.ChainRunner(context, dest / "Game/Audio", dest / unfit.TRASH_DIR)
+    (command,) = tool_commands(copy_script("copy /b a.txt+*.addon a.txt"))
+
+    with pytest.raises(unfit.UnfitError, match=r"copy: no file matches \*\.addon"):
+        runner.run(command.chain)
+    assert (dest / "Game/Audio/a.txt").read_bytes() == b"A"
+
+
+# An install script that starts a build script in a folder it names, then
+# re-imports a folder into an archive and patches that archive in place.
+PAKS_DIR = "{app}\\Game\\Paks\\"
+PAKS_SCRIPT = [
+    "{tmp}\\",
+    PAKS_DIR,
+    "{tmp}\\work\\build01.bat",
+    PAKS_DIR,
+    "/C ",
+    "{tmp}\\work\\fgpack.exe",
+    " -w -r Patch.pak DLC.pak DLC&&rd /q /s DLC&&del Patch.pak",
+    "{cmd}",
+    PAKS_DIR,
+    "/C ",
+    "{tmp}\\x2.exe",
+    " DLC.pak DLC.pak.x2&&del DLC.pak.x2",
+    "{cmd}",
+]
+PAKS_BUILD01 = (
+    ":s1\n"
+    '"fitgirl2-path\\work\\countdown.exe" 1\n'
+    "if not exist 001.pak goto s1\n"
+    '"fitgirl2-path\\work\\x5.exe" -s-1g 001.pak 001.pak.x5 001.pak_'
+    "&&del 001.pak.x5&&move 001.pak_ 001.pak\n"
+    'move "001.pak" "Final_0001.pak"\n'
+)
+FINAL_PAK = b"OLD" + b"DIFF"
+DLC_PAK = b"HEAD" + b"A" + b"B" + b"X2"
+
+
+def make_paks_unpacked(root: Path, x2_patch: bytes = b"X2") -> Path:
+    """An unpacked folder before the build script, re-import and x2 patch."""
+    dest = root / "game"
+    for folder in ("Game/Paks", "Game/Other"):
+        write(dest / folder / "001.pak", b"OLD")
+        write(dest / folder / "001.pak.x5", b"DIFF")
+    paks = dest / "Game/Paks"
+    write(paks / "Patch.pak", b"bms script")
+    write(paks / "DLC.pak", b"HEAD")
+    write(paks / "DLC/a.uasset", b"A")
+    write(paks / "DLC/sub/b.uexp", b"B")
+    write(paks / "DLC.pak.x2", x2_patch)
+    work = dest / "work/work"
+    for tool in ("x5.exe", "countdown.exe", "fgpack.exe"):
+        write(work / tool, b"stub")
+    write(work / "build01.bat", PAKS_BUILD01.replace("\n", "\r\n").encode())
+    manifest = (
+        f"{md5(FINAL_PAK)} *..\\Game\\Paks\\Final_0001.pak\r\n"
+        f"{md5(DLC_PAK)} *..\\Game\\Paks\\DLC.pak\r\n"
+    )
+    write(dest / "_Redist/fitgirl.md5", manifest.encode())
+    return dest
+
+
+def test_parse_reads_a_build_script_and_its_folder() -> None:
+    actions, others = unfit.parse_installer_commands(PAKS_SCRIPT)
+
+    script, reimport, patch = actions
+    assert script == unfit.BuildScriptRun(
+        "setup.exe command 1", "Game\\Paks", "build01.bat"
+    )
+    assert isinstance(reimport, unfit.InstallerCommand)
+    assert reimport.chain.steps[0] == unfit.Step(
+        "fgpack.exe", ("-w", "-r", "Patch.pak", "DLC.pak", "DLC"), "work\\fgpack.exe"
+    )
+    assert isinstance(patch, unfit.InstallerCommand)
+    assert patch.chain.steps[0].tool == "x2.exe"
+    assert others == []
+
+
+def test_finish_runs_the_script_in_its_folder_and_patches_in_place(
+    tmp_path: Path, fake_wine: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pack, dest = make_pack(tmp_path, PAKS_SCRIPT), make_paks_unpacked(tmp_path)
+
+    code = finish(pack, dest, fake_wine)
+    output = capsys.readouterr().out
+
+    assert code == 0, output
+    paks = dest / "Game/Paks"
+    assert (paks / "Final_0001.pak").read_bytes() == FINAL_PAK
+    assert (paks / "DLC.pak").read_bytes() == DLC_PAK
+    assert sorted(path.name for path in paks.iterdir()) == ["DLC.pak", "Final_0001.pak"]
+    other = dest / "Game/Other"
+    assert sorted(path.name for path in other.iterdir()) == ["001.pak", "001.pak.x5"]
+    assert "post-install: replaying build01.bat" not in output, "named scripts wait"
+    assert "setup.exe command 1: build01.bat in Game\\Paks" in output
+    assert "2 ok, 0 bad, 0 missing" in output
+
+
+def test_finish_twice_skips_the_script_and_the_in_place_tools(
+    tmp_path: Path,
+    fake_wine: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    pack, dest = make_pack(tmp_path, PAKS_SCRIPT), make_paks_unpacked(tmp_path)
+    assert finish(pack, dest, fake_wine) == 0
+    capsys.readouterr()
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+
+    code = finish(pack, dest, fake_wine)
+    output = capsys.readouterr().out
+
+    assert code == 0, output
+    assert "0 command chain(s) ran, 3 skipped" in output
+    assert (dest / "Game/Paks/DLC.pak").read_bytes() == DLC_PAK
+
+
+def test_a_failing_in_place_tool_leaves_its_target_as_it_was(
+    tmp_path: Path, fake_wine: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pack = make_pack(tmp_path, PAKS_SCRIPT)
+    dest = make_paks_unpacked(tmp_path, x2_patch=b"BAD")
+
+    code = finish(pack, dest, fake_wine)
+    errors = capsys.readouterr().err
+
+    assert code == 1
+    assert "setup.exe command 3: x2.exe exited with 2: x2: bad patch" in errors
+    paks = dest / "Game/Paks"
+    assert (paks / "DLC.pak").read_bytes() == b"HEAD" + b"A" + b"B"
+    assert (paks / "DLC.pak.x2").is_file()
+    assert not list(paks.glob("*.unfit-work"))
+
+
+def test_reimport_needs_both_switches() -> None:
+    with pytest.raises(unfit.UnfitError, match="-w -r SCRIPT ARCHIVE DIR"):
+        unfit.reimport_operands(["-w", "Patch.pak", "DLC.pak", "DLC"])
+
+
+def test_clone_file_copies_the_content(tmp_path: Path) -> None:
+    source = write(tmp_path / "source.bin", bytes(range(256)) * 300)
+
+    unfit.clone_file(source, tmp_path / "copy.bin")
+
+    assert (tmp_path / "copy.bin").read_bytes() == source.read_bytes()
+
+
+# Folder patches: one in place, one into a new folder.
+FOLDER_SCRIPT = [
+    "{tmp}\\",
+    "{app}\\Game\\Data\\",
+    "/C ",
+    "{tmp}\\x5n.exe",
+    " -s-2g -f . data.x5n .&&del data.x5n",
+    "{cmd}",
+    "{app}\\",
+    "/C ",
+    "{tmp}\\x5n.exe",
+    " -s-2g . inner.x5n new&&del inner.x5n",
+    "{cmd}",
+]
+
+
+def make_folder_unpacked(root: Path) -> Path:
+    """An unpacked folder before both folder patches."""
+    dest = root / "game"
+    write(dest / "Game/Data/keep.dat", b"same")
+    write(dest / "Game/Data/data.x5n", b"changed.dat=new text")
+    write(dest / "inner.x5n", b"extra.dat=added")
+    manifest = (
+        f"{md5(b'same')} *..\\Game\\Data\\keep.dat\r\n"
+        f"{md5(b'new text')} *..\\Game\\Data\\changed.dat\r\n"
+        f"{md5(b'added')} *..\\new\\extra.dat\r\n"
+    )
+    write(dest / "_Redist/fitgirl.md5", manifest.encode())
+    return dest
+
+
+def test_finish_applies_folder_patches(
+    tmp_path: Path, fake_wine: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pack, dest = make_pack(tmp_path, FOLDER_SCRIPT), make_folder_unpacked(tmp_path)
+
+    code = finish(pack, dest, fake_wine)
+    output = capsys.readouterr().out
+
+    assert code == 0, output
+    data = dest / "Game/Data"
+    assert sorted(path.name for path in data.iterdir()) == ["changed.dat", "keep.dat"]
+    assert (dest / "new/extra.dat").read_bytes() == b"added"
+    assert not (dest / "inner.x5n").exists()
+    assert "3 ok, 0 bad, 0 missing" in output
+
+
+def test_a_new_folder_left_by_an_interrupted_patch_is_replaced(
+    tmp_path: Path, fake_wine: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pack, dest = make_pack(tmp_path, FOLDER_SCRIPT), make_folder_unpacked(tmp_path)
+    write(dest / "new/partial.dat", b"half")
+
+    code = finish(pack, dest, fake_wine)
+
+    assert code == 0, capsys.readouterr().out
+    assert not (dest / "new/partial.dat").exists()
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        " -s-2g . data.x5n .",
+        " -s-2g -f . data.x5n ..\\elsewhere",
+        " -s-2g -z . data.x5n new",
+        " -f . data.x5n",
+    ],
+)
+def test_unsupported_folder_patches_are_rejected(arguments: str) -> None:
+    literals = [*FOLDER_SCRIPT[:4], arguments, "{cmd}"]
+
+    with pytest.raises(unfit.UnfitError, match="x5n.exe"):
+        unfit.parse_installer_commands(literals)
+
+
+# Optional voice volumes that each hold "inner.x5n": the script unpacks one,
+# patches the game folder into "new" with it, and a batch file from a {tmp}
+# volume moves the result into place. The extractor unpacked every volume up
+# front, so only the last inner.x5n is left. Volume c is not in the pack.
+VOICES = ("c", "a", "b")
+VOICE_SCRIPT = [
+    "{tmp}\\",
+    *UNARC[1:],
+    "mover",
+    "{tmp}\\",
+    "{src}\\fg-06.bin",
+]
+for _voice in VOICES:
+    VOICE_SCRIPT += [
+        *UNARC,
+        "{app}\\",
+        f"{{src}}\\fg-optional-{_voice}-vo.bin",
+        "{app}\\temp-fitgirl",
+        "{app}\\",
+        "/C ",
+        "{tmp}\\x5n.exe",
+        " -s-2g . inner.x5n new&&del inner.x5n",
+        "{cmd}",
+        "{app}\\",
+        "/C call ",
+        "{tmp}\\mover.bat",
+        "{cmd}",
+    ]
+
+
+def test_parse_reads_volume_unpacks_and_batch_calls() -> None:
+    actions, others = unfit.parse_installer_commands(VOICE_SCRIPT)
+
+    assert actions[0] == unfit.TempVolumeUnpack(
+        "setup.exe fg-06.bin", "fg-06.bin", "mover"
+    )
+    assert actions[1] == unfit.VolumeUnpack(
+        "setup.exe fg-optional-c-vo.bin", "fg-optional-c-vo.bin", ""
+    )
+    assert actions[3] == unfit.BatchCall("setup.exe command 2", "", "mover.bat")
+    assert unfit.count_commands(actions) == 6
+    assert others == []
+
+
+def test_a_wildcard_move_needs_a_folder(tmp_path: Path, fake_wine: Path) -> None:
+    write(tmp_path / "game/new/a.stream", b"a")
+    write(tmp_path / "game/Data", b"not a folder")
+    context = unfit.PostInstallContext(
+        root=tmp_path / "game",
+        scripts_root=tmp_path / "game",
+        wine=fake_wine,
+        xdelta=Path("xdelta3"),
+        windows_root="Z:\\game",
+    )
+    runner = unfit.ChainRunner(context, tmp_path / "game", tmp_path / "game/.trash")
+
+    with pytest.raises(unfit.UnfitError, match="Data is not a folder"):
+        runner.move("new\\*.stream", "Data")
+    runner.move("new\\*.wem", "Data")
