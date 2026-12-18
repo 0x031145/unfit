@@ -64,6 +64,8 @@ mismatch, and calls `FreeArcExtract` in a worker process under Wine.
     automatically. On Apple Silicon, Rosetta 2 is required as well. When Heroic
     has several builds, plain Wine is preferred over `-DXMT` variants (a
     rendering layer for games); `--wine` overrides the choice.
+  - A Wine named with `--wine` or `$UNFIT_WINE` must be an executable file;
+    unfit does not fall back to another one.
 - `fitgirl-extractor.exe` v0.2.1 is downloaded on first use into
   `~/.local/share/unfit/` on Linux or
   `~/Library/Application Support/unfit/` on macOS, and checked against a
@@ -332,12 +334,14 @@ recognises these shapes:
 | helper | `{app}\FOLDER\`, `/C `, `{tmp}\[SUB\]TOOL`, `ARGS`, `{cmd}` | `x5.exe` (options `-m`, `-s[-SIZE]`), `x5n.exe` (also `-f`), `x2n.exe` (three files), `x2.exe` (two files), `builder.exe` (one file), `fgpack.exe -w -r SCRIPT ARCHIVE DIR`, each optionally followed by `del`, `rd` and `move` |
 | command | `{app}\FOLDER\`, `/C `, `COMMANDS`, `{cmd}` | `del` (`/q`, `/f`), `rd` (`/s`, `/q`), `copy` (`/b`, `/y`), `move` (`/y`), joined by `&&` |
 | build script | `{app}\FOLDER\`, `{tmp}\work\buildNN.bat` | the pack's script, run in `FOLDER` at this point |
-| batch call | `{app}\FOLDER\`, `/C call `, `{tmp}\NAME.bat`, `{cmd}` | a batch file from a `{tmp}` volume; each line a command as above |
+| batch call | `{app}\FOLDER\`, `/C call `, `{tmp}\NAME.bat`, `{cmd}` | a batch file from a `{tmp}` volume; each line a command as above (`@`, `pause` and comments are dropped, `exit` ends it, labels and `goto` are not supported) |
 | archive | `{tmp}\arc.ini`, `{tmp}\unarc.dll`, `{app}\FOLDER\`, `{app}\ARCHIVE` | archives in the game folder |
 | volume | `{tmp}\arc.ini`, `{tmp}\unarc.dll`, `{app}\FOLDER\` or `[BASE,] {tmp}\`, `{src}\VOLUME.bin` | the extractor already unpacked it; see below |
 
 Wildcards are accepted only in the last part of the files `del` removes,
 `copy` reads and `move` moves into a folder, so they stay inside `FOLDER`.
+They follow `cmd.exe` rules: only `*` and `?` are special, and `*.*` also
+matches names without an extension.
 Inno constants, `..`, absolute paths or other programs in `ARGS` stop the
 replay before anything runs. Tools that only work on the installer's temp
 files are not replayed (`fnr.exe`, see
@@ -362,9 +366,10 @@ For each command, in order:
    `DEST/.unfit-tools/`, runs under Wine in `FOLDER`. An output left by an
    interrupted run is moved aside first, because `hpatchz` refuses to
    overwrite it and a half-built bank is useless. Tools that change a file in
-   place (`x2.exe`, `fgpack.exe -w -r`) work on a copy (a reflink on btrfs
-   and XFS) that replaces the file only when the tool succeeds, so an
-   interrupted run can repeat. `del` and `rd` work as in the scripts above;
+   place (`x2.exe`, `x2n.exe`, `fgpack.exe -w -r`) work on a copy (a reflink
+   on btrfs and XFS) that replaces the file only when the tool succeeds, so
+   an interrupted run can repeat. `x5n.exe -f` patches a whole folder in
+   place, which cannot be undone: if it fails, unpack the game again. `del` and `rd` work as in the scripts above;
    `copy` and `move` are done in Python, and `move` replaces its target.
 
 An archive is unpacked with the extractor: it is linked as a volume next to
@@ -373,6 +378,10 @@ files are moved into `FOLDER`. The extractor also copies the installer's own
 files (`_Redist\...`) into every destination; those are left out, using the
 list `innoextract --list` gives. The archive is then deleted, as the
 installer's unpacker does. A missing archive is skipped.
+
+A batch call runs only the lines that still have something to do, so it can
+be replayed again after a failure. A failing command or line is undone as
+described under [Post-install scripts](#post-install-scripts).
 
 Volumes are the extractor's job, with one exception. Some packs ship one file
 under the same name in several volumes, e.g. an `inner.x5n` patch per
