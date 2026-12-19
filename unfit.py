@@ -1419,19 +1419,55 @@ def post_extract_verify(dest: Path, bar: ProgressBar) -> int:
 
 SCRIPT_PLACEHOLDER = re.compile(r"^fitgirl\d*-path\\", re.IGNORECASE)
 SCRIPT_GLOB = re.compile(r"^build\d*\.bat$", re.IGNORECASE)
-POST_INSTALL_TOOLS = frozenset({"fgpack.exe", "x.exe", "raw.exe", "run.exe", "x5.exe"})
-INSTALLER_TOOLS = frozenset(
-    {"x5.exe", "x5n.exe", "x2n.exe", "builder.exe", "x2.exe", "fgpack.exe"}
+# Programs that run under Wine; :func:`step_files` knows their arguments.
+WINE_TOOLS = frozenset(
+    {
+        "x5.exe",
+        "x5n.exe",
+        "x2n.exe",
+        "x2.exe",
+        "builder.exe",
+        "fgpack.exe",
+        "fgpack2.exe",
+        "fgpack3.exe",
+        "fgpack4.exe",
+    }
 )
+POST_INSTALL_TOOLS = WINE_TOOLS | {"x.exe", "raw.exe", "run.exe"}
+INSTALLER_TOOLS = WINE_TOOLS | {"raw.exe"}
 # Tools that write a new output and refuse (or should not) reuse an old one.
-FRESH_OUTPUT_TOOLS = frozenset({"x5.exe", "builder.exe"})
+FRESH_OUTPUT_TOOLS = frozenset(
+    {"x5.exe", "builder.exe", "fgpack.exe", "fgpack3.exe", "fgpack4.exe"}
+)
 # Tools that change their target in place: they run on a copy, which replaces
 # the target only when the tool succeeds, so an interrupted run can repeat.
 IN_PLACE_TOOLS = frozenset({"x2.exe", "x2n.exe"})
-SHELL_COMMANDS = frozenset({"del", "rd", "copy", "move"})
+# Archivers that unpack into the folder they run in (7-Zip's ``x``).
+EXTRACT_TOOLS = frozenset({"fgpack2.exe"})
+
+
+class ModeCall(NamedTuple):
+    """A program called as ``TOOL MODE FILE... [NUMBER...]``."""
+
+    mode: str
+    files: int
+    numbers: bool
+    usage: str
+
+
+MODE_CALLS = {
+    "fgpack.exe": ModeCall("c", 2, numbers=True, usage="c INPUT OUTPUT [NUMBER...]"),
+    "fgpack2.exe": ModeCall("x", 1, numbers=False, usage="x ARCHIVE"),
+    "fgpack3.exe": ModeCall("d", 3, numbers=False, usage="d INPUT HEADER OUTPUT"),
+}
+# Programs called as ``TOOL INPUT OUTPUT``.
+CONVERT_TOOLS = frozenset({"fgpack.exe", "fgpack4.exe"})
+SHELL_COMMANDS = frozenset({"del", "rd", "md", "copy", "move"})
+SCRIPT_SHELL_COMMANDS = frozenset({"del", "copy", "move"})
 SHELL_FLAGS = {
     "del": frozenset({"/q", "/f"}),
     "rd": frozenset({"/q", "/s"}),
+    "md": frozenset(),
     "copy": frozenset({"/b", "/y"}),
     "move": frozenset({"/y"}),
 }
@@ -1762,6 +1798,65 @@ def reimport_operands(args: Sequence[str]) -> tuple[str, str, str]:
     return operands[0], operands[1], operands[2]
 
 
+def mode_operands(step: Step) -> tuple[str, ...] | None:
+    """Return the files of a ``TOOL MODE FILE... [NUMBER...]`` call.
+
+    Args:
+        step: One parsed command.
+
+    Returns:
+        The file operands, or None when the tool has no such form or its first
+        argument is not the mode word.
+
+    Raises:
+        UnfitError: When the mode word fits but the rest does not.
+    """
+    form = MODE_CALLS.get(step.tool)
+    if form is None or not step.args or step.args[0].lower() != form.mode:
+        return None
+    files = step.args[1 : 1 + form.files]
+    extra = step.args[1 + form.files :]
+    if (
+        len(files) != form.files
+        or any(arg.startswith("-") for arg in files)
+        or (extra and not form.numbers)
+        or not all(arg.isascii() and arg.isdecimal() for arg in extra)
+    ):
+        raise UnfitError(f"{step.tool} is only supported as '{form.usage}'")
+    return files
+
+
+def literal_positions(step: Step) -> frozenset[int]:
+    """Return where a program's arguments are passed as written, not as paths.
+
+    Args:
+        step: A step that runs a program under Wine.
+
+    Returns:
+        Positions in ``step.args`` of switches, a mode word and the numbers
+        after a mode call's files.
+    """
+    positions = {index for index, arg in enumerate(step.args) if arg.startswith("-")}
+    form = MODE_CALLS.get(step.tool)
+    if form is not None and mode_operands(step) is not None:
+        positions.add(0)
+        positions.update(range(1 + form.files, len(step.args)))
+    return frozenset(positions)
+
+
+def writes_fresh_output(step: Step) -> bool:
+    """Return True when a program writes a new output that must not exist yet.
+
+    Args:
+        step: A step that runs a program under Wine.
+
+    Returns:
+        True for tools in :data:`FRESH_OUTPUT_TOOLS`, except a re-import,
+        whose output is its input archive.
+    """
+    return step.tool in FRESH_OUTPUT_TOOLS and not is_reimport(step)
+
+
 def step_files(step: Step) -> StepFiles:
     """Validate a step and report the files it reads and writes.
 
@@ -1774,7 +1869,7 @@ def step_files(step: Step) -> StepFiles:
     Raises:
         UnfitError: When the tool is unknown or its arguments do not fit.
     """
-    if step.tool in {"del", "rd"}:
+    if step.tool in {"del", "rd", "md"}:
         return StepFiles((), ())
     if step.tool == "copy":
         return StepFiles(step.args[:-1], step.args[-1:])
@@ -1785,13 +1880,22 @@ def step_files(step: Step) -> StepFiles:
             raise UnfitError("builder.exe takes exactly 'TARGET'")
         target = step.args[0]
         return StepFiles((f"{target}.map", f"{target}.sml"), (target,))
-    if step.tool == "fgpack.exe":
-        if is_reimport(step):
-            script, archive, folder = reimport_operands(step.args)
-            return StepFiles((script, archive), (archive,), (folder,))
-        if len(step.args) != 2:
-            raise UnfitError("fgpack.exe takes exactly 'INPUT OUTPUT'")
+    files = mode_operands(step)
+    if files is not None:
+        if step.tool in EXTRACT_TOOLS:
+            return StepFiles(files, ())
+        return StepFiles(files[:-1], files[-1:])
+    if is_reimport(step):
+        script, archive, folder = reimport_operands(step.args)
+        return StepFiles((script, archive), (archive,), (folder,))
+    if step.tool in CONVERT_TOOLS:
+        if len(step.args) != 2 or any(arg.startswith("-") for arg in step.args):
+            raise UnfitError(f"{step.tool} takes exactly 'INPUT OUTPUT'")
         return StepFiles((step.args[0],), (step.args[1],))
+    if step.tool in MODE_CALLS:
+        raise UnfitError(
+            f"{step.tool} is only supported as '{MODE_CALLS[step.tool].usage}'"
+        )
     if step.tool == "x2.exe":
         if len(step.args) != 2 or any(arg.startswith("-") for arg in step.args):
             raise UnfitError("x2.exe takes exactly 'TARGET PATCH'")
@@ -1867,7 +1971,8 @@ def parse_step(text: str, origin: str) -> Step:
         The parsed step.
 
     Raises:
-        UnfitError: For unknown programs, wildcards or unsafe paths.
+        UnfitError: For unknown programs, unsafe paths, or wildcards where
+            one exact file is needed.
     """
     try:
         words = split_cmd_words(text)
@@ -1876,7 +1981,7 @@ def parse_step(text: str, origin: str) -> Step:
     if not words:
         raise UnfitError(f"{origin}: empty command")
     head, args = words[0], tuple(words[1:])
-    if head.lower() in {"del", "move"}:
+    if head.lower() in SCRIPT_SHELL_COMMANDS:
         command = head.lower()
         # Scripts delete themselves and their helpers when done; unfit keeps
         # them so ``--finish`` can replay, so those targets are dropped here.
@@ -1885,8 +1990,6 @@ def parse_step(text: str, origin: str) -> Step:
             return Step("del", ())
         try:
             operands = shell_operands(command, kept)
-            if any(has_wildcard(operand) for operand in operands):
-                raise UnfitError("wildcards are not supported in build scripts")
             for operand in operands:
                 check_script_path(operand)
         except UnfitError as error:
@@ -1941,7 +2044,7 @@ def shell_operands(command: str, words: Sequence[str]) -> tuple[str, ...]:
     the first source is the output, as ``copy`` appends the rest to it.
 
     Args:
-        command: ``del``, ``rd``, ``copy`` or ``move``.
+        command: ``del``, ``rd``, ``md``, ``copy`` or ``move``.
         words: The arguments after the command word.
 
     Returns:
@@ -1968,7 +2071,7 @@ def shell_operands(command: str, words: Sequence[str]) -> tuple[str, ...]:
         operands = [*sources, target]
     elif command == "move" and len(operands) != 2:
         raise UnfitError("move takes exactly 'SOURCE TARGET'")
-    exact = operands if command == "rd" else operands[-1:]
+    exact = operands if command in {"rd", "md"} else operands[-1:]
     if command != "del" and any(has_wildcard(operand) for operand in exact):
         raise UnfitError(f"wildcards are not supported here: {' '.join(words)}")
     for operand in operands:
@@ -1978,7 +2081,7 @@ def shell_operands(command: str, words: Sequence[str]) -> tuple[str, ...]:
 
 
 def parse_shell_step(text: str, origin: str) -> Step:
-    """Parse ``del``, ``rd``, ``copy /b`` or ``move`` from an install script.
+    """Parse ``del``, ``rd``, ``md``, ``copy /b`` or ``move`` from an install script.
 
     Unlike :func:`parse_step`, wildcards are allowed in the files ``del``
     removes and ``copy`` reads: the install script runs these in a working
@@ -2869,7 +2972,8 @@ class ChainRunner:
 
         Args:
             moved: Where the file or folder is about to be.
-            original: Where it is now.
+            original: Where undo puts it: where it is now, or a trash slot
+                for a file or folder the chain creates.
         """
         record_undo(self._trash, self._context.root, moved, original)
 
@@ -2885,17 +2989,18 @@ class ChainRunner:
         handlers: dict[str, Callable[[Step], None]] = {
             "del": lambda command: self.delete(command.args),
             "rd": lambda command: self.remove_folders(command.args),
+            "md": lambda command: self.make_folders(command.args),
             "copy": lambda command: self.concatenate(command.args),
             "move": lambda command: self.move(*command.args),
             "raw.exe": self.raw,
             "x.exe": self.xdelta,
         }
-        if step.tool == "fgpack.exe" and not is_reimport(step):
-            self.unpack_file(step)
-        elif step.tool in handlers:
+        if step.tool in handlers:
             handlers[step.tool](step)
-        elif step.tool in INSTALLER_TOOLS:
-            self.installer_tool(step)
+        elif step.tool in EXTRACT_TOOLS:
+            self.extract(step)
+        elif step.tool in WINE_TOOLS:
+            self.wine_tool(step)
         else:
             raise UnfitError(f"unsupported post-install tool {step.tool}")
 
@@ -2911,28 +3016,131 @@ class ChainRunner:
         positional, options = raw_options(step.args)
         raw_copy(self.path(positional[0]), self.path(positional[1]), options)
 
-    def unpack_file(self, step: Step) -> None:
-        """Run ``fgpack.exe IN OUT`` under Wine, which unpacks one file.
+    def extract(self, step: Step) -> None:
+        """Run an archiver's ``x ARCHIVE`` and move what it unpacks into place.
+
+        The archiver runs in an empty scratch folder, so it never meets an
+        existing file; each file it writes then replaces its namesake in the
+        working folder, journalled so that a failed chain removes it again.
 
         Args:
-            step: The ``fgpack.exe`` step without switches.
+            step: The ``fgpack2.exe x ARCHIVE`` step (7-Zip).
 
         Raises:
-            UnfitError: When the tool fails or writes nothing.
+            UnfitError: When the archiver fails, unpacks nothing or unpacks
+                a link.
         """
-        source, target = (self.path(arg) for arg in step.args)
-        run_tool(
-            [
-                str(self._context.wine),
-                self.windows(self.program(step)),
-                self.windows(source),
-                self.windows(target),
-            ],
-            self._cwd,
-            wine=True,
+        (argument,) = step_files(step).inputs
+        archive = self.path(argument)
+        scratch = self.contained(
+            self._cwd / f"{archive.name}{WORK_SUFFIX}", f"{argument}{WORK_SUFFIX}"
         )
-        if not target.is_file():
-            raise UnfitError(f"fgpack.exe did not write {target.name}")
+        if not remove_tree(scratch):
+            raise UnfitError(f"cannot clear {scratch}")
+        scratch.mkdir()
+        try:
+            run_tool(
+                [
+                    str(self._context.wine),
+                    self.windows(self.program(step)),
+                    step.args[0],
+                    self.windows(archive),
+                ],
+                scratch,
+                wine=True,
+            )
+            unpacked = self.adopt(scratch)
+        finally:
+            remove_tree(scratch)
+        if not unpacked:
+            raise UnfitError(f"{step.tool} unpacked nothing from {argument}")
+
+    def adopt(self, scratch: Path) -> int:
+        """Move every file below ``scratch`` to the same place in the working folder.
+
+        Args:
+            scratch: Folder a program unpacked into.
+
+        Returns:
+            How many files were moved.
+
+        Raises:
+            UnfitError: When the folder holds a link, or a file would replace
+                a folder.
+        """
+        moved = 0
+        for dirpath, dirnames, filenames in os.walk(scratch):
+            folder = Path(dirpath)
+            for name in (*dirnames, *filenames):
+                if (folder / name).is_symlink():
+                    link = (folder / name).relative_to(scratch).as_posix()
+                    raise UnfitError(f"unpacked a link, which is not supported: {link}")
+            for filename in filenames:
+                relative = (folder / filename).relative_to(scratch)
+                target = self.contained(
+                    resolve_case_insensitive(self._cwd, str(relative)),
+                    relative.as_posix(),
+                )
+                self.ensure_folder(target.parent, relative.parent.as_posix())
+                self.place(folder / filename, target)
+                moved += 1
+        return moved
+
+    def place(self, produced: Path, target: Path) -> None:
+        """Move a new file into place, keeping the file it replaces for undo.
+
+        The journal sends the new file to the trash on undo, which deletes it.
+
+        Args:
+            produced: The new file.
+            target: Where it goes.
+
+        Raises:
+            UnfitError: When ``target`` is a folder.
+        """
+        if target.is_dir():
+            raise UnfitError(f"{target.name} is a folder, not a file")
+        if target.is_file():
+            self.park(target)
+        self.record(target, self.trash_slot(target.name))
+        produced.replace(target)
+
+    def make_folders(self, targets: Sequence[str]) -> None:
+        """Do what ``md FOLDER...`` does; an existing folder is left alone.
+
+        The first folder created is journalled, so undoing the chain removes
+        it with everything below it.
+
+        Args:
+            targets: Folders to create, as written in the script.
+
+        Raises:
+            UnfitError: When a file is in the way.
+        """
+        for target in targets:
+            self.ensure_folder(self.path(target), target)
+
+    def ensure_folder(self, path: Path, label: str) -> None:
+        """Create a folder and its parents, journalling the first one created.
+
+        Undoing the chain then removes that folder with everything below it.
+
+        Args:
+            path: The folder; nothing happens when it exists.
+            label: What the folder came from, for the message.
+
+        Raises:
+            UnfitError: When a file is in the way.
+        """
+        if path.is_dir():
+            return
+        top = path
+        while not top.parent.exists():
+            top = top.parent
+        if top.exists() or top.is_symlink() or not top.parent.is_dir():
+            raise UnfitError(f"a file is in the way of {label}")
+        self.record(top, self.trash_slot(top.name))
+        path.mkdir(parents=True)
 
     def program(self, step: Step) -> Path:
         r"""Find the Windows program a step runs.
@@ -2961,25 +3169,25 @@ class ChainRunner:
                 return candidate
         raise UnfitError(f"{name} is neither in setup.exe nor in the pack's files")
 
-    def installer_tool(self, step: Step) -> None:
+    def wine_tool(self, step: Step) -> None:
         """Run a helper program under Wine.
 
-        ``x5.exe`` (hpatchz) refuses to overwrite its output, and a
-        ``builder.exe`` output left by an interrupted run is incomplete, so
-        such a file is moved to the trash first. Tools that change a file in
-        place work on a copy that replaces the file only on success; the old
-        file goes to the trash, so a later failure in the chain restores it.
-        ``x5n.exe -f`` patches a whole folder in place, which cannot be undone.
+        ``x5.exe`` (hpatchz) refuses to overwrite its output, and an output
+        left by an interrupted run is incomplete, so such a file is moved to
+        the trash first. Tools that change a file in place work on a copy
+        that replaces the file only on success; the old file goes to the
+        trash, so a later failure in the chain restores it. ``x5n.exe -f``
+        patches a whole folder in place, which cannot be undone.
 
         Args:
-            step: An ``x5.exe``, ``x5n.exe``, ``x2n.exe``, ``x2.exe``,
-                ``builder.exe`` or ``fgpack.exe -w -r`` step.
+            step: A step of one of the :data:`WINE_TOOLS` other than an
+                archiver.
 
         Raises:
             UnfitError: When the tool is missing, fails or writes nothing.
         """
         files = step_files(step)
-        if step.tool in FRESH_OUTPUT_TOOLS:
+        if writes_fresh_output(step):
             self.delete(files.outputs)
         self.remove_folders(files.new_folders)
         in_place = step.tool in IN_PLACE_TOOLS or is_reimport(step)
@@ -2989,13 +3197,14 @@ class ChainRunner:
             if target
             else None
         )
-        options = [arg for arg in step.args if arg.startswith("-")]
-        operands: list[str] = []
-        for arg in step.args:
-            if arg.startswith("-"):
+        literal = literal_positions(step)
+        arguments: list[str] = []
+        for index, arg in enumerate(step.args):
+            if index in literal:
+                arguments.append(arg)
                 continue
             path = self.path(arg)
-            operands.append(self.windows(work if work and path == target else path))
+            arguments.append(self.windows(work if work and path == target else path))
         if target is not None and work is not None:
             clone_file(target, work)
         try:
@@ -3003,8 +3212,7 @@ class ChainRunner:
                 [
                     str(self._context.wine),
                     self.windows(self.program(step)),
-                    *options,
-                    *operands,
+                    *arguments,
                 ],
                 self._cwd,
                 wine=True,
@@ -3174,13 +3382,25 @@ class ChainRunner:
         Args:
             path: What to delete once the chain succeeds.
         """
-        self._trash.mkdir(parents=True, exist_ok=True)
-        self._deleted += 1
-        parked = self._trash / f"{self._deleted}-{path.name}"
-        while parked.exists():
-            parked = parked.with_name(f"0{parked.name}")
+        parked = self.trash_slot(path.name)
         self.record(parked, path)
         path.replace(parked)
+
+    def trash_slot(self, name: str) -> Path:
+        """Return an unused path in this chain's trash folder.
+
+        Args:
+            name: Name of the file or folder that goes there.
+
+        Returns:
+            A path that does not exist yet; the trash folder does.
+        """
+        self._trash.mkdir(parents=True, exist_ok=True)
+        self._deleted += 1
+        slot = self._trash / f"{self._deleted}-{name}"
+        while slot.exists():
+            slot = slot.with_name(f"0{slot.name}")
+        return slot
 
 
 @dataclasses.dataclass
@@ -3496,6 +3716,21 @@ def load_build_scripts(dest: Path) -> BuildScripts | None:
     return BuildScripts(scripts_root, batches, shutil.which("xdelta3"))
 
 
+def uses_wildcards(chain: Chain) -> bool:
+    """Return True when a chain names files with ``*`` or ``?``.
+
+    Such a chain can only run in a folder the install script names: in a
+    folder guessed from its inputs, a pattern could match the wrong files.
+
+    Args:
+        chain: The chain to inspect.
+
+    Returns:
+        True when any argument holds a wildcard.
+    """
+    return any(has_wildcard(arg) for step in chain.steps for arg in step.args)
+
+
 def replay_build_scripts(
     dest: Path,
     wine: Path,
@@ -3526,6 +3761,23 @@ def replay_build_scripts(
     }
     if not pending:
         return 0
+    guessed = next(
+        (
+            chain.origin
+            for batches in pending.values()
+            for batch in batches
+            for chain in batch.chains
+            if uses_wildcards(chain)
+        ),
+        None,
+    )
+    if guessed is not None:
+        LOGGER.error(
+            "post-install: not replayed, %s: wildcards are only replayed in "
+            "scripts that setup.exe starts in a folder it names",
+            guessed,
+        )
+        return 1
     folder = scripts.scripts_root.relative_to(dest)
     print(f"post-install: replaying {', '.join(pending)} from {folder}")
     try:
@@ -3566,7 +3818,7 @@ def plan_in_folder(
         if probes:
             ready = probes_exist(workdir, chain)
         else:
-            ready = has_delete_targets(workdir, chain)
+            ready = has_pending_targets(workdir, chain)
         if ready:
             planned.append(PlannedChain(number, chain, workdir))
         else:
@@ -4224,7 +4476,7 @@ def chain_has_work(workdir: Path, chain: Chain) -> bool:
         nothing, when something it deletes is still there.
     """
     if not chain_probes(chain):
-        return has_delete_targets(workdir, chain)
+        return has_pending_targets(workdir, chain)
     return probes_exist(workdir, chain)
 
 
@@ -4247,22 +4499,25 @@ def find_batch_script(root: Path, bases: Sequence[str], script: str) -> Path | N
     return None
 
 
-def has_delete_targets(workdir: Path, chain: Chain) -> bool:
-    """Return True when a ``del``/``rd`` chain still has something to remove.
+def has_pending_targets(workdir: Path, chain: Chain) -> bool:
+    """Return True when a ``del``/``rd``/``md`` chain still has something to do.
 
     Args:
         workdir: The chain's working folder.
         chain: A chain whose steps read no files.
 
     Returns:
-        True when a file or folder it names exists.
+        True when a file or folder it removes exists, or a folder it creates
+        does not.
     """
     for step in chain.steps:
         for target in step.args:
-            if step.tool == "rd" and resolve_case_insensitive(workdir, target).is_dir():
-                return True
             if step.tool == "del" and matching_files(workdir, target):
                 return True
+            if step.tool in {"rd", "md"}:
+                is_dir = resolve_case_insensitive(workdir, target).is_dir()
+                if is_dir is (step.tool == "rd"):
+                    return True
     return False
 
 
@@ -4287,7 +4542,7 @@ def place_installer_inputs(root: Path, command: InstallerCommand) -> Path | None
     )
     probes = chain_probes(command.chain)
     if not probes:
-        return workdir if has_delete_targets(workdir, command.chain) else None
+        return workdir if has_pending_targets(workdir, command.chain) else None
     moves: list[Move] = []
     missing: list[str] = []
     for probe in probes:
@@ -4661,7 +4916,7 @@ def has_pending_input(
         folder = PureWindowsPath(action.workdir)
         workdir = resolve_case_insensitive(root, action.workdir)
         if not chain_probes(action.chain):
-            if has_delete_targets(workdir, action.chain):
+            if has_pending_targets(workdir, action.chain):
                 return True
             continue
         probes = [
@@ -4775,7 +5030,7 @@ def helper_programs(
             for action in actions
             if isinstance(action, InstallerCommand)
             for step in action.chain.steps
-            if step.tool in INSTALLER_TOOLS
+            if step.tool in WINE_TOOLS
             and PureWindowsPath(step.exe or step.tool).as_posix().lower() in carried
         }
     )

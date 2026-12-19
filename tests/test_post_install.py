@@ -241,7 +241,7 @@ def test_a_failed_check_keeps_the_work_folder(
     "line",
     [
         '"fitgirl2-path\\work\\evil.exe" archive.pak\n',
-        "copy archive.pak elsewhere.pak\n",
+        "copy /a archive.pak elsewhere.pak\n",
         '"fitgirl2-path\\work\\raw.exe" "media\\a.vid" ..\\..\\out.bin\n',
         '"fitgirl2-path\\work\\raw.exe" "media\\a.vid" C:\\out.bin\n',
         '"fitgirl2-path\\work\\raw.exe" "media\\a.vid" archive.pak -zero\n',

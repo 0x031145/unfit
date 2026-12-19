@@ -66,7 +66,7 @@ def test_raw_copy_rejects_an_offset_past_the_end(tmp_path: Path) -> None:
     ("text", "message"),
     [
         ("del /s a.tmp", "unsupported del option /s"),
-        ("move *.tmp out", "wildcards are not supported"),
+        ("move a.tmp *.out", "wildcards are not supported"),
         ('del "fitgirl2-path\\work\\\ufffd.bat" b\ufffd.tmp', "undecodable"),
     ],
 )

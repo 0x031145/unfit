@@ -1076,3 +1076,342 @@ def test_a_wildcard_move_needs_a_folder(tmp_path: Path, fake_wine: Path) -> None
     with pytest.raises(unfit.UnfitError, match="Data is not a folder"):
         runner.move("new\\*.stream", "Data")
     runner.move("new\\*.wem", "Data")
+
+
+# A pack whose install script unpacks its tools into {tmp}, starts build01.bat
+# in the game folder, calls a batch file that creates folders and moves files
+# into them, then copies tails into the moved archives with raw.exe. The
+# build script unpacks an archive with 7-Zip, rebuilds files with several
+# helpers and joins pieces with copy /b, wildcards included.
+# Stand-in for wine: fgpack.exe c prefixes "c", fgpack2.exe x unpacks a zip
+# into the folder it runs in ("link" becomes a link to /), fgpack3.exe d joins
+# its input and header, fgpack4.exe strips "BNK:", x5.exe is OLD + DIFF and
+# x2.exe appends its patch in place.
+REBUILD_WINE = r"""#!/usr/bin/env python3
+import os
+import sys
+import zipfile
+from pathlib import Path
+
+def unix(path):
+    return Path(path[2:].replace("\\", "/"))
+
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("wine-11.0 (fake)")
+    raise SystemExit(0)
+tool = args[0].replace("\\", "/").rsplit("/", 1)[-1].lower()
+if tool == "winepath.exe":
+    print("Z:" + args[2].replace("/", "\\"))
+elif tool == "fgpack.exe":
+    mode, source, target, *numbers = args[1:]
+    if mode != "c" or numbers != ["256", "8", "7"]:
+        raise SystemExit(f"unexpected arguments {args[1:]}")
+    unix(target).write_bytes(b"c" + unix(source).read_bytes())
+elif tool == "fgpack2.exe":
+    mode, archive = args[1:]
+    if mode != "x" or any(Path.cwd().iterdir()):
+        raise SystemExit("unexpected call")
+    with zipfile.ZipFile(unix(archive)) as handle:
+        for name in handle.namelist():
+            if name == "link":
+                os.symlink("/", name)
+            else:
+                handle.extract(name, ".")
+elif tool == "fgpack3.exe":
+    mode, source, header, target = args[1:]
+    unix(target).write_bytes(unix(source).read_bytes() + unix(header).read_bytes())
+elif tool == "fgpack4.exe":
+    source, target = args[1:]
+    unix(target).write_bytes(unix(source).read_bytes().removeprefix(b"BNK:"))
+elif tool == "x5.exe":
+    old, diff, new = (unix(arg) for arg in args[1:] if not arg.startswith("-"))
+    if new.exists():
+        raise SystemExit("out file already exists")
+    new.write_bytes(old.read_bytes() + diff.read_bytes())
+elif tool == "x2.exe":
+    target, patch = (unix(arg) for arg in args[1:])
+    target.write_bytes(target.read_bytes() + patch.read_bytes())
+else:
+    raise SystemExit(f"unexpected tool {tool}")
+"""
+UNARC_TMP = ["{tmp}\\arc.ini", "{tmp}\\unarc.dll"]
+REBUILD_SCRIPT = [
+    *UNARC_TMP,
+    "work",
+    "{tmp}\\",
+    "{src}\\fg-03.bin",
+    "{app}\\",
+    "{tmp}\\work\\build01.bat",
+    *UNARC_TMP,
+    "mover",
+    "{tmp}\\",
+    "{src}\\fg-03.bin",
+    "{app}\\",
+    "/C call ",
+    "{tmp}\\mover.bat",
+    "{cmd}",
+    "{app}\\",
+    "/C ",
+    "{tmp}\\work\\raw.exe",
+    ' "packs\\one\\tail.bin" "packs\\one\\data.pak" -ioff=0 -ooff=8'
+    '&&del "packs\\one\\tail.bin"',
+    "{cmd}",
+]
+REBUILD_BUILD01 = (
+    '"fitgirl2-path\\work\\fgpack2.exe" x inner.fgpack\n'
+    "del inner.fgpack\n"
+    ":one\n"
+    '"fitgirl2-path\\work\\countdown.exe" 1\n'
+    "if not exist big.fgpack goto one\n"
+    '"fitgirl2-path\\work\\x5.exe" base.img one.c.x5 one.c\n'
+    "del one.c.x5\n"
+    "copy /b one.pak+one.c\n"
+    "del one.c\n"
+    '"fitgirl2-path\\work\\fgpack3.exe" d big.fgpack big.fgh big.fgr\n'
+    "del big.fgh big.fgpack\n"
+    '"fitgirl2-path\\work\\fgpack.exe" c big.a big.a_ 256 8 7\n'
+    "del big.a\n"
+    '"fitgirl2-path\\work\\x5.exe" -s-512m big.a_ big.pak.x2.x5 big.pak.x2\n'
+    "del big.pak.x2.x5 big.a_\n"
+    '"fitgirl2-path\\work\\x2.exe" big.pak big.pak.x2\n'
+    "del big.pak.x2\n"
+    '"fitgirl2-path\\work\\raw.exe" big.fgr big.pak -ioff=0 -ooff=1\n'
+    "del big.fgr\n"
+    '"fitgirl2-path\\work\\run.exe" " " http://example.invalid '
+    '"fitgirl2-path\\work\\fitgirl01.txt" 0\n'
+    "copy /b update.pak+update_*.b\n"
+    "del update_*.b\n"
+    "del base.img\n"
+    'del "fitgirl2-path\\work\\build01.bat"\n'
+)
+REBUILD_LIST = "".join(
+    f'cmd /c ""fitgirl2-path\\work\\fgpack4.exe" update_{number}.b '
+    f'update_{number}.b_&&move update_{number}.b_ update_{number}.b"\n'
+    for number in (1, 2)
+)
+REBUILD_MOVER = (
+    'md "packs\\one\\"\n'
+    'md "packs\\two\\"\n'
+    'move "one.pak" "packs\\one\\data.pak"\n'
+    'move "big.pak" "packs\\two\\data.pak"\n'
+)
+REBUILT = {
+    "packs\\one\\data.pak": b"ONE" + b"IMG" + b"+C" + b"T",
+    "packs\\two\\data.pak": b"B" + b"FH" + b"c" + b"A" + b"X",
+    "update.pak": b"U" + b"one" + b"two",
+}
+
+
+def crlf(text: str) -> bytes:
+    """Encode a batch file the way Windows writes it."""
+    return text.replace("\n", "\r\n").encode()
+
+
+def make_rebuild_unpacked(root: Path) -> Path:
+    """An unpacked folder before the build script, the batch call and raw.exe."""
+    dest = root / "game"
+    pieces = {
+        "inner.fgpack": zip_bytes({"base.img": b"IMG", "one.c.x5": b"+C"}),
+        "base.img": b"STALE",
+        "one.pak": b"ONE",
+        "big.fgpack": b"F",
+        "big.fgh": b"H",
+        "big.a": b"A",
+        "big.pak.x2.x5": b"X",
+        "big.pak": b"BIG",
+        "update.pak": b"U",
+        "update_1.b": b"BNK:one",
+        "update_2.b": b"BNK:two",
+        "packs/one/tail.bin": b"T",
+    }
+    for name, data in pieces.items():
+        write(dest / name, data)
+    work = dest / "work/work"
+    for tool in ("fgpack", "fgpack2", "fgpack3", "fgpack4", "x5", "x2", "raw", "run"):
+        write(work / f"{tool}.exe", b"stub")
+    write(work / "countdown.exe", b"stub")
+    write(work / "build01.bat", crlf(REBUILD_BUILD01))
+    write(work / "fitgirl01.txt", crlf(REBUILD_LIST))
+    write(dest / "mover/mover.bat", crlf(REBUILD_MOVER))
+    manifest = "".join(f"{md5(data)} *..\\{name}\r\n" for name, data in REBUILT.items())
+    write(dest / "_Redist/fitgirl.md5", manifest.encode())
+    return dest
+
+
+@pytest.fixture
+def rebuild_wine(make_wine: Callable[[str], Path], fake_innoextract: Path) -> Path:
+    """A fake wine binary for the rebuild tools, with the fake innoextract."""
+    return make_wine(REBUILD_WINE)
+
+
+def rebuild_runner(dest: Path, wine: Path) -> unfit.ChainRunner:
+    """A chain runner in ``dest`` whose Windows paths the fake wine understands."""
+    write(dest / "work/work/fgpack2.exe", b"stub")
+    context = unfit.PostInstallContext(
+        root=dest,
+        scripts_root=dest / "work",
+        wine=wine,
+        xdelta=Path("xdelta3"),
+        windows_root="Z:" + str(dest).replace("/", "\\"),
+    )
+    return unfit.ChainRunner(context, dest, dest / unfit.TRASH_DIR / "chain")
+
+
+def left_in(dest: Path) -> list[str]:
+    """Names in ``dest`` besides the tools and an empty trash folder."""
+    trash = dest / unfit.TRASH_DIR
+    assert not trash.exists() or not any(trash.iterdir())
+    skipped = {"work", unfit.TRASH_DIR}
+    return sorted(path.name for path in dest.iterdir() if path.name not in skipped)
+
+
+def test_parse_reads_raw_copies_and_batch_calls() -> None:
+    actions, others = unfit.parse_installer_commands(REBUILD_SCRIPT)
+
+    assert [type(action).__name__ for action in actions] == [
+        "TempVolumeUnpack",
+        "BuildScriptRun",
+        "TempVolumeUnpack",
+        "BatchCall",
+        "InstallerCommand",
+    ]
+    raw = actions[-1]
+    assert isinstance(raw, unfit.InstallerCommand)
+    assert raw.chain.steps == (
+        unfit.Step(
+            "raw.exe",
+            ("packs\\one\\tail.bin", "packs\\one\\data.pak", "-ioff=0", "-ooff=8"),
+            "work\\raw.exe",
+        ),
+        unfit.Step("del", ("packs\\one\\tail.bin",)),
+    )
+    assert others == []
+
+
+def test_finish_rebuilds_moves_and_completes_the_archives(
+    tmp_path: Path, rebuild_wine: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pack, dest = make_pack(tmp_path, REBUILD_SCRIPT), make_rebuild_unpacked(tmp_path)
+
+    code = finish(pack, dest, rebuild_wine)
+    output = capsys.readouterr().out
+
+    assert code == 0, output
+    for name, data in REBUILT.items():
+        assert (dest / name.replace("\\", "/")).read_bytes() == data
+    assert sorted(path.name for path in dest.iterdir()) == [
+        "_Redist",
+        "packs",
+        "update.pak",
+    ]
+    assert sorted(path.name for path in (dest / "packs").iterdir()) == ["one", "two"]
+    assert "setup.exe command 1: build01.bat in ." in output
+    assert "setup.exe command 2: mover.bat, 3 command(s)" in output
+    assert "setup.exe command 3: raw.exe" in output
+    assert "removed the installer's temp folder(s) work, mover" in output
+    assert "3 ok, 0 bad, 0 missing" in output
+
+
+def test_finish_twice_leaves_the_rebuilt_archives_alone(
+    tmp_path: Path, rebuild_wine: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pack, dest = make_pack(tmp_path, REBUILD_SCRIPT), make_rebuild_unpacked(tmp_path)
+    assert finish(pack, dest, rebuild_wine) == 0
+    capsys.readouterr()
+
+    code = finish(pack, dest, rebuild_wine)
+    output = capsys.readouterr().out
+
+    assert code == 0, output
+    assert "post-install: replaying" not in output
+    assert "3 ok, 0 bad, 0 missing" in output
+
+
+def test_a_failed_chain_removes_what_an_archive_unpacked(
+    tmp_path: Path, rebuild_wine: Path
+) -> None:
+    dest = tmp_path / "game"
+    unpacked = {"base.img": b"IMG", "new.x5": b"N", "sub/a.x5": b"A"}
+    write(dest / "inner.fgpack", zip_bytes(unpacked))
+    write(dest / "base.img", b"STALE")
+    chain = unfit.Chain(
+        "build01.bat:1",
+        (
+            unfit.Step("fgpack2.exe", ("x", "inner.fgpack"), "work\\fgpack2.exe"),
+            unfit.Step("move", ("missing.bin", "out.bin")),
+        ),
+    )
+
+    with pytest.raises(unfit.UnfitError, match="its changes were undone"):
+        rebuild_runner(dest, rebuild_wine).run(chain)
+
+    assert (dest / "base.img").read_bytes() == b"STALE"
+    assert left_in(dest) == ["base.img", "inner.fgpack"]
+
+
+def test_an_archive_holding_a_link_is_refused(
+    tmp_path: Path, rebuild_wine: Path
+) -> None:
+    dest = tmp_path / "game"
+    write(dest / "inner.fgpack", zip_bytes({"link": b""}))
+    step = unfit.Step("fgpack2.exe", ("x", "inner.fgpack"), "work\\fgpack2.exe")
+
+    with pytest.raises(unfit.UnfitError, match="unpacked a link"):
+        rebuild_runner(dest, rebuild_wine).run(unfit.Chain("build01.bat:1", (step,)))
+
+    assert left_in(dest) == ["inner.fgpack"]
+
+
+def test_a_failed_chain_removes_the_folders_it_made(
+    tmp_path: Path, rebuild_wine: Path
+) -> None:
+    dest = tmp_path / "game"
+    write(dest / "keep/old.bin", b"old")
+    chain = unfit.Chain(
+        "mover.bat:1",
+        (
+            unfit.Step("md", ("keep\\", "new\\sub\\")),
+            unfit.Step("move", ("missing.bin", "new\\sub\\out.bin")),
+        ),
+    )
+
+    with pytest.raises(unfit.UnfitError, match="its changes were undone"):
+        rebuild_runner(dest, rebuild_wine).run(chain)
+
+    assert left_in(dest) == ["keep"]
+    assert (dest / "keep/old.bin").read_bytes() == b"old"
+
+
+def test_md_refuses_a_file_in_the_way(tmp_path: Path, rebuild_wine: Path) -> None:
+    dest = tmp_path / "game"
+    write(dest / "new", b"file")
+    chain = unfit.Chain("mover.bat:1", (unfit.Step("md", ("new\\sub",)),))
+
+    with pytest.raises(unfit.UnfitError, match="a file is in the way of new"):
+        rebuild_runner(dest, rebuild_wine).run(chain)
+
+    assert (dest / "new").read_bytes() == b"file"
+
+
+@pytest.mark.parametrize(
+    ("line", "message"),
+    [
+        ('"fitgirl2-path\\work\\fgpack2.exe" e inner.fgpack', "'x ARCHIVE'"),
+        ('"fitgirl2-path\\work\\fgpack2.exe" x inner.fgpack 5', "'x ARCHIVE'"),
+        ('"fitgirl2-path\\work\\fgpack2.exe" x ..\\inner.fgpack', "not allowed"),
+        ('"fitgirl2-path\\work\\fgpack3.exe" d a.fgpack a.fgr', "'d INPUT HEADER"),
+        ('"fitgirl2-path\\work\\fgpack.exe" c a.a a.a_ fast', "'c INPUT OUTPUT"),
+        ('"fitgirl2-path\\work\\fgpack4.exe" a.b', "'INPUT OUTPUT'"),
+        ('"fitgirl2-path\\work\\fgpack4.exe" -x a.b a.b_', "'INPUT OUTPUT'"),
+        ("copy /b a.rpf+b.rpf *.rpf", "wildcards are not supported here"),
+    ],
+)
+def test_unsupported_rebuild_commands_are_rejected(line: str, message: str) -> None:
+    with pytest.raises(unfit.UnfitError, match=message):
+        unfit.parse_step(line, "build01.bat:1")
+
+
+def test_md_takes_exact_folders() -> None:
+    with pytest.raises(unfit.UnfitError, match="wildcards are not supported here"):
+        unfit.parse_shell_step('md "packs\\*\\"', "mover.bat:1")

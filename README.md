@@ -384,25 +384,35 @@ Without these steps the rebuilt files and the archive fail verification.
 unfit replays them after unpacking, and it does **not** hand the scripts to
 `cmd.exe`. It parses them and accepts only commands it knows:
 
-- `fgpack.exe IN OUT`: run under Wine, from the pack's `work` folder
+- `fgpack.exe IN OUT`, `fgpack4.exe IN OUT`, `fgpack.exe c IN OUT [N...]`
+  and `fgpack3.exe d IN HEADER OUT`: run under Wine, from the pack's `work`
+  folder; an OUT left by an interrupted run is moved aside first
+- `fgpack2.exe x ARCHIVE` (7-Zip with the pack's codecs): runs under Wine in
+  an empty scratch folder; each file it unpacks then replaces its namesake
+  in the working folder (links are refused)
+- `x5.exe`, `x2.exe` and the other helpers of
+  [Install-script commands](#install-script-commands)
 - `x.exe -d -s SRC PATCH OUT`: run as the native `xdelta3`
 - `raw.exe IN OUT [-ioff=N] [-ilen=N] [-ooff=N]`: done in Python, writes
   into OUT without truncating it
 - `run.exe ... LIST ...`: the list's command chains run in parallel (half the
   CPU threads)
-- `del`: files are moved aside and removed only after their chain succeeds
+- `del`, `move` and `copy /b A+B+... [OUT]`: done in Python; deleted and
+  replaced files are moved aside and removed only after their chain succeeds
 - labels, `goto`, lines that are only `if [not] exist FILE goto LABEL`,
   `countdown.exe` and `echo` markers only sync scripts that the installer
   starts together, so they are skipped (unfit runs the scripts one after
   another)
 
-Anything else (other programs, wildcards, absolute paths, `..`, `%`
-variables, and `&`, `|`, `<`, `>` or `^` outside quotes) stops the replay
-**before** anything runs, and the files stay as unpacked. The scripts never
-name their working folder, so unfit uses the one folder that holds every
-input a chain reads (names match case-insensitively, as on Windows). Two
-candidate folders count as an error. Chains whose inputs are already gone
-count as skipped. The scripts and tools in `work\` stay until the game
+Anything else (other programs, absolute paths, `..`, `%` variables, and `&`,
+`|`, `<`, `>` or `^` outside quotes) stops the replay **before** anything
+runs, and the files stay as unpacked. Most scripts never name their working
+folder, so unfit uses the one folder that holds every input a chain reads
+(names match case-insensitively, as on Windows). Two candidate folders count
+as an error. Wildcards (in the files `del` removes and `copy` reads) are
+only accepted in scripts that the install script starts in a folder it
+names, see below: in a folder guessed from the inputs, a pattern could match
+the wrong files. Chains whose inputs are already gone count as skipped. The scripts and tools in `work\` stay until the game
 verifies clean (`0 bad, 0 missing`), so `unfit --finish DIR` can replay them
 after a failure; then the folder is removed, as the installer removes its
 temp folder (it stays if `fitgirl.md5` lists a file in it).
@@ -465,6 +475,16 @@ the files of a folder back into an archive as a script describes it;
 `x5n.exe` is `hpatchz` with folder support, patching a folder in place
 (`-f . DIFF .`) or into a new folder (`. DIFF new`).
 
+Some also move rebuilt archives into folders with a batch file from a
+volume, then copy the archives' last parts in at fixed offsets:
+
+```
+cd {app}
+{tmp}\work\build01.bat
+call {tmp}\mover.bat              (md "dlc\one\", move "one.pak" "dlc\one\data.pak", ...)
+{tmp}\work\raw.exe "dlc\one\tail.pak" "dlc\one\data.pak" -ioff=0 -ooff=N && del "dlc\one\tail.pak"
+```
+
 unfit reads the compiled script from `setup.exe` without running it: it
 decodes the setup header (LZMA, with Inno Setup's chunk checksums) and walks
 the script's string literals, which are stored in program order. It
@@ -472,8 +492,8 @@ recognises these shapes:
 
 | Shape | Literals | Accepted |
 | --- | --- | --- |
-| helper | `{app}\FOLDER\`, `/C `, `{tmp}\[SUB\]TOOL`, `ARGS`, `{cmd}` | `x5.exe` (options `-m`, `-s[-SIZE]`), `x5n.exe` (also `-f`), `x2n.exe` (three files), `x2.exe` (two files), `builder.exe` (one file), `fgpack.exe -w -r SCRIPT ARCHIVE DIR`, each optionally followed by `del`, `rd` and `move` |
-| command | `{app}\FOLDER\`, `/C `, `COMMANDS`, `{cmd}` | `del` (`/q`, `/f`), `rd` (`/s`, `/q`), `copy` (`/b`, `/y`), `move` (`/y`), joined by `&&` |
+| helper | `{app}\FOLDER\`, `/C `, `{tmp}\[SUB\]TOOL`, `ARGS`, `{cmd}` | `x5.exe` (options `-m`, `-s[-SIZE]`), `x5n.exe` (also `-f`), `x2n.exe` (three files), `x2.exe` (two files), `builder.exe` (one file), `fgpack.exe -w -r SCRIPT ARCHIVE DIR`, `raw.exe`, and the `fgpack*.exe` forms of [Post-install scripts](#post-install-scripts), each optionally followed by `del`, `rd` and `move` |
+| command | `{app}\FOLDER\`, `/C `, `COMMANDS`, `{cmd}` | `del` (`/q`, `/f`), `rd` (`/s`, `/q`), `md`, `copy` (`/b`, `/y`), `move` (`/y`), joined by `&&` |
 | build script | `{app}\FOLDER\`, `{tmp}\work\buildNN.bat` | the pack's script, run in `FOLDER` at this point |
 | batch call | `{app}\FOLDER\`, `/C call `, `{tmp}\NAME.bat`, `{cmd}` | a batch file from a `{tmp}` volume; each line a command as above (`@`, `pause` and comments are dropped, `exit` ends it, labels and `goto` are not supported) |
 | archive | `{tmp}\arc.ini`, `{tmp}\unarc.dll`, `{app}\FOLDER\`, `{app}\ARCHIVE` | archives in the game folder |
@@ -501,7 +521,7 @@ For each command, in order:
    (wildcard inputs only in `FOLDER`),
 2. if an input is missing (the command already ran, or an optional volume
    was not unpacked), the command is skipped; so is a `del`/`rd` that finds
-   nothing to remove,
+   nothing to remove and an `md` whose folder exists,
 3. otherwise the helper, unpacked from `setup.exe` with `innoextract` into
    `DEST/.unfit-tools/`, runs under Wine in `FOLDER`. An output left by an
    interrupted run is moved aside first, because `hpatchz` refuses to
@@ -510,8 +530,9 @@ For each command, in order:
    reflink on btrfs and XFS) that replaces the file only when the tool
    succeeds, so an interrupted run can repeat. `x5n.exe -f` patches a whole
    folder in place, which cannot be undone: if it fails, unpack the game
-   again. `del` and `rd` work as in the scripts above; `copy` and `move` are
-   done in Python, and `move` replaces its target.
+   again. `del` and `rd` work as in the scripts above; `md`, `copy` and
+   `move` are done in Python, and `move` replaces its target. A folder `md`
+   creates is removed again when its chain fails.
 
 An archive is unpacked with the extractor: it is linked as a volume next to
 `setup.exe` in a staging folder, unpacked into `DEST/.unfit-unpack/`, and its
@@ -571,6 +592,12 @@ its real Wine in the sandbox; point `--wine` at the Wine binary itself.
   needs them.
 - Post-install steps that use commands other than the ones listed above are
   reported and not replayed.
+- `build*.bat` scripts are replayed line by line, as `cmd.exe` runs them,
+  and each line is undone on its own. If unfit is killed right after a line
+  that changes a file in place (`copy /b A+B`, `x2.exe`, a `move` over the
+  original) and before the next line deletes that line's input, the next
+  `--finish` applies the change again and the file fails verification;
+  unpack the game again then.
 - When an optional volume is left out, its files' checksums may still be
   added to `fitgirl.md5` (`copy /b fitgirl.md5+*.addon`): the extractor
   copies every `.addon` list the installer carries, whichever parts are
