@@ -73,6 +73,5 @@ programs it ships. Keep these properties:
   and no names of their own games, packs, downloads or machines, in
   messages, code, comments, tests or docs. Use generic examples such as
   `archive.pak` or `Some Game [FitGirl Repack]`.
-- No co-author trailers for AI agents.
 - The version is in two places that a test keeps equal: `version` in
   `pyproject.toml` and `UNFIT_VERSION` in `unfit.py`.
