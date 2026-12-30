@@ -115,6 +115,8 @@ OPTIONAL_VOLUME_PREFIXES = ("fg-selective-", "fg-optional-")
 FITGIRL_VOLUME_GLOB = "fg-*.bin"
 FITGIRL_VOLUME_PREFIX = "fg-"
 VOLUMES_MANIFEST = "fitgirl-bins.md5"
+VOLUMES_MANIFEST_GLOB = "MD5/*.md5"
+SETUP_NAME = "setup.exe"
 DODI_VOLUME_SUFFIX = ".doi"
 EXTRACTOR_VOLUME_SUFFIX = ".bin"
 MANIFEST_TAG = re.compile(r"\s*\[[^\]]*\]\s*$")
@@ -343,6 +345,85 @@ def parse_unpacked_bytes(listing: str) -> int:
     )
 
 
+def is_fitgirl_volume(path: Path) -> bool:
+    """Tell whether a file is named like a FitGirl volume (``fg-*.bin``).
+
+    Args:
+        path: The file.
+
+    Returns:
+        True for a FitGirl volume name, whatever its case.
+    """
+    name = path.name.lower()
+    return name.startswith(FITGIRL_VOLUME_PREFIX) and name.endswith(
+        EXTRACTOR_VOLUME_SUFFIX
+    )
+
+
+def missing_volumes(pack_dir: Path, manifest: Path) -> list[str]:
+    """List the required volumes that are not in the pack folder.
+
+    Args:
+        pack_dir: The repack folder.
+        manifest: The pack's checksum list, which names every volume.
+
+    Returns:
+        Missing volumes, without the optional ones, in name order.
+    """
+    listings = FolderListings()
+    missing: list[str] = []
+    for relative in sorted(read_md5_manifest(manifest)):
+        found = find_ignoring_case(pack_dir, relative, listings)
+        if (found is None or not found.is_file()) and not is_optional_volume(relative):
+            missing.append(relative)
+    return missing
+
+
+def incomplete_pack(pack_dir: Path, missing: Sequence[str]) -> UnfitError:
+    """Build the error for a pack that lacks some of its own files.
+
+    Args:
+        pack_dir: The repack folder.
+        missing: What is not there, at least one entry.
+
+    Returns:
+        The error to raise.
+    """
+    names = " and ".join(filter(None, [", ".join(missing[:-1]), missing[-1]]))
+    return UnfitError(
+        f"the pack is incomplete, {names} missing in {pack_dir} - "
+        "download the missing files again"
+    )
+
+
+def check_essential_files(pack_dir: Path) -> None:
+    """Check that a FitGirl pack has its installer, checksum list and volumes.
+
+    Every missing file is named at once. When only some volumes are missing,
+    that is left to :func:`check_volumes_present`, since a run can skip them.
+
+    Args:
+        pack_dir: The repack folder.
+
+    Raises:
+        UnfitError: When the installer, the checksum list or every volume is
+            missing. Folders that hold no trace of a FitGirl pack pass.
+    """
+    files = [path for path in pack_dir.iterdir() if path.is_file()]
+    has_volumes = any(is_fitgirl_volume(path) for path in files)
+    manifest = find_volumes_manifest(pack_dir)
+    volumes = missing_volumes(pack_dir, manifest) if manifest is not None else []
+    if not has_volumes and not any(is_fitgirl_volume(Path(name)) for name in volumes):
+        return
+    missing: list[str] = []
+    if not any(path.name.lower() == SETUP_NAME for path in files):
+        missing.append(SETUP_NAME)
+    if manifest is None:
+        missing.append(VOLUMES_MANIFEST_GLOB)
+    if missing or not has_volumes:
+        raise incomplete_pack(pack_dir, [*missing, *volumes])
+
+
 def find_setup(pack_dir: Path) -> Path:
     """Locate the repack's ``setup.exe``, whatever its case.
 
@@ -357,9 +438,15 @@ def find_setup(pack_dir: Path) -> Path:
     """
     if not pack_dir.is_dir():
         raise UnfitError(f"not a directory: {pack_dir}")
-    for entry in sorted(pack_dir.iterdir()):
-        if entry.name.lower() == "setup.exe" and entry.is_file():
-            return entry
+    files = sorted(path for path in pack_dir.iterdir() if path.is_file())
+    for path in files:
+        if path.name.lower() == SETUP_NAME:
+            return path
+    if any(
+        is_fitgirl_volume(path) or path.suffix.lower() == DODI_VOLUME_SUFFIX
+        for path in files
+    ):
+        raise incomplete_pack(pack_dir, [SETUP_NAME])
     raise UnfitError(f"no setup.exe in {pack_dir} - is this a supported repack?")
 
 
@@ -378,16 +465,14 @@ def find_pack_files(pack_dir: Path) -> PackFiles:
         The files that make up the repack.
 
     Raises:
-        UnfitError: If the folder is not a recognised repack.
+        UnfitError: If the folder is not a recognised repack, or lacks files
+            that no run can do without.
     """
+    if pack_dir.is_dir():
+        check_essential_files(pack_dir)
     setup = find_setup(pack_dir)
     files = sorted(path for path in pack_dir.iterdir() if path.is_file())
-    bins = tuple(
-        path
-        for path in files
-        if path.name.lower().startswith(FITGIRL_VOLUME_PREFIX)
-        and path.suffix.lower() == EXTRACTOR_VOLUME_SUFFIX
-    )
+    bins = tuple(path for path in files if is_fitgirl_volume(path))
     if bins:
         return PackFiles(pack_dir, setup, bins, find_volumes_manifest(pack_dir))
     dodi = tuple(path for path in files if path.suffix.lower() == DODI_VOLUME_SUFFIX)
@@ -404,7 +489,7 @@ def find_pack_files(pack_dir: Path) -> PackFiles:
     )
 
 
-def find_volumes_manifest(pack_dir: Path) -> Path:
+def find_volumes_manifest(pack_dir: Path) -> Path | None:
     """Find FitGirl's checksum list of the volumes, ``MD5/fitgirl-bins.md5``.
 
     The folder and file names match without regard to case; when the list
@@ -414,10 +499,7 @@ def find_volumes_manifest(pack_dir: Path) -> Path:
         pack_dir: The repack folder.
 
     Returns:
-        The checksum list.
-
-    Raises:
-        UnfitError: When the pack has none.
+        The checksum list, or None when the pack has none.
     """
     folder = find_ignoring_case(pack_dir, "MD5")
     manifests = (
@@ -430,7 +512,7 @@ def find_volumes_manifest(pack_dir: Path) -> Path:
         else []
     )
     if not manifests:
-        raise UnfitError(f"no MD5/*.md5 manifest in {pack_dir}")
+        return None
     preferred = [path for path in manifests if path.name.lower() == VOLUMES_MANIFEST]
     return (preferred or manifests)[0]
 
@@ -6184,14 +6266,32 @@ def run_worker(session: ExtractSession, volume: str, tools: Path) -> bool:
     return False
 
 
+def check_volumes_present(pack: PackFiles) -> None:
+    """Check that no required volume is missing, before anything is hashed.
+
+    Args:
+        pack: The repack; one without a checksum list passes.
+
+    Raises:
+        UnfitError: When a required volume is missing.
+    """
+    if pack.volumes_manifest is None:
+        return
+    missing = missing_volumes(pack.pack_dir, pack.volumes_manifest)
+    if missing:
+        error = incomplete_pack(pack.pack_dir, missing)
+        raise UnfitError(f"{error} (or rerun with --allow-partial to skip them)")
+
+
 def check_volumes(
     pack: PackFiles, bar: ProgressBar, *, allow_partial: bool = False
 ) -> tuple[str, ...]:
     """Verify the volumes and select those safe to unpack.
 
-    Missing optional volumes are ignored. Damaged or missing required volumes
-    abort by default; with ``allow_partial`` they are excluded from extraction
-    and the final check reports the files that came from them.
+    Missing optional volumes are ignored. Missing required volumes abort by
+    default, before anything is hashed, and damaged ones afterwards. With
+    ``allow_partial`` they are excluded from extraction and the final check
+    reports the files that came from them.
 
     Args:
         pack: The repack.
@@ -6211,23 +6311,19 @@ def check_volumes(
             "while unpacking"
         )
         return ()
+    if not allow_partial:
+        check_volumes_present(pack)
     report = verify_bins(pack, bar)
     print(f"bins: {describe_report(report, optional_missing=True)}")
     if not report.ok:
         raise UnfitError("no usable volumes: all volumes are missing or damaged")
     bad = [entry.path for entry in report.bad]
-    missing_required = required_missing(report)
     missing_optional = [
         relative for relative in report.missing if is_optional_volume(relative)
     ]
     if bad and not allow_partial:
         raise UnfitError(
             "volume checksum mismatch - delete and re-download those files "
-            "(or rerun with --allow-partial to skip them)"
-        )
-    if missing_required and not allow_partial:
-        raise UnfitError(
-            f"missing volumes: {', '.join(missing_required)} "
             "(or rerun with --allow-partial to skip them)"
         )
     exclude = unusable_volumes(report)
@@ -6578,6 +6674,8 @@ def run_extract(
     Raises:
         UnfitError: When the volumes, listing or free space rule out unpacking.
     """
+    if options.skip_md5 and not options.allow_partial:
+        check_volumes_present(pack)
     exclude = (
         check_volumes(pack, bar, allow_partial=options.allow_partial)
         if not options.skip_md5

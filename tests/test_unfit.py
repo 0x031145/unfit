@@ -516,6 +516,55 @@ def test_check_volumes_rejects_when_all_volumes_unusable(
         unfit.check_volumes(pack, bar, allow_partial=True)
 
 
+@pytest.mark.parametrize(
+    ("removed", "missing"),
+    [
+        (["setup.exe"], "setup.exe missing in"),
+        (["MD5/fitgirl-bins.md5"], "MD5/*.md5 missing in"),
+        (["setup.exe", "MD5/fitgirl-bins.md5"], "setup.exe and MD5/*.md5 missing in"),
+        (["setup.exe", "fg-02.bin"], "setup.exe and fg-02.bin missing in"),
+        (
+            ["setup.exe", "fg-01.bin", "fg-02.bin", "fg-optional-extra.bin"],
+            "setup.exe, fg-01.bin and fg-02.bin missing in",
+        ),
+        (["fg-01.bin", "fg-02.bin"], "fg-01.bin and fg-02.bin missing in"),
+    ],
+)
+def test_an_incomplete_pack_names_every_missing_file(
+    make_pack: Callable[[str, Sequence[str]], Path],
+    removed: list[str],
+    missing: str,
+) -> None:
+    pack_dir = make_pack(
+        "Example Game [FitGirl Repack]",
+        ["fg-01.bin", "fg-02.bin", "fg-optional-extra.bin"],
+    )
+    if "fg-optional-extra.bin" not in removed:
+        (pack_dir / "fg-optional-extra.bin").unlink()
+    for relative in removed:
+        (pack_dir / relative).unlink()
+
+    with pytest.raises(unfit.UnfitError) as caught:
+        unfit.find_pack_files(pack_dir)
+
+    assert f"the pack is incomplete, {missing} {pack_dir}" in str(caught.value)
+    assert "download the missing files again" in str(caught.value)
+
+
+def test_a_dodi_pack_without_its_installer_is_incomplete(tmp_path: Path) -> None:
+    make_file(tmp_path / "data1.doi", b"volume")
+
+    with pytest.raises(unfit.UnfitError, match="incomplete, setup.exe missing"):
+        unfit.find_pack_files(tmp_path)
+
+
+def test_a_folder_without_volumes_or_installer_is_no_pack(tmp_path: Path) -> None:
+    make_file(tmp_path / "data.bin", b"something else")
+
+    with pytest.raises(unfit.UnfitError, match="is this a supported repack"):
+        unfit.find_pack_files(tmp_path)
+
+
 def test_the_version_matches_the_project_file() -> None:
     project = Path(unfit.__file__).with_name("pyproject.toml").read_text()
 

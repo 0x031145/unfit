@@ -282,11 +282,13 @@ user namespaces), and on macOS, unfit warns and runs unsandboxed;
 
 1. Finds `setup.exe`, the `fg-*.bin` volumes and `MD5/*.md5`, or, for a DODI
    pack, the `*.doi` volumes (see [DODI packs](#dodi-packs)).
-2. Hashes each present volume. Missing `fg-selective-*` and `fg-optional-*`
-   volumes are ignored (optional downloads). Damaged or missing required
-   volumes abort unless `--allow-partial` is set, in which case they are
-   passed to the extractor as `--exclude` and the final check reports the
-   files that came from them. DODI packs skip this step.
+2. Stops when `setup.exe`, the checksum list or a required volume is
+   missing, naming every missing file, and then hashes each present volume.
+   Missing `fg-selective-*` and `fg-optional-*` volumes are ignored (optional
+   downloads). Missing or damaged required volumes abort unless
+   `--allow-partial` is set, in which case they are passed to the extractor
+   as `--exclude` and the final check reports the files that came from them.
+   DODI packs skip this step.
 3. Runs `fitgirl-extractor --list` to learn the exact unpacked size, creates
    the destination, then checks free space.
 4. Unpacks with `--skip-bin-check --skip-verify`, streaming the extractor's

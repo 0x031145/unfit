@@ -157,6 +157,29 @@ def test_rejects_a_destination_inside_the_pack(
     assert not (pack / "output").exists()
 
 
+@pytest.mark.parametrize("flags", [[], ["--skip-md5"]])
+def test_a_missing_volume_stops_the_run_before_anything_is_hashed(
+    sandbox: Path,
+    make_pack: Callable[[str, Sequence[str]], Path],
+    tool_args: list[str],
+    capsys: pytest.CaptureFixture[str],
+    flags: list[str],
+) -> None:
+    pack = make_pack(PACK_NAME, ["fg-01.bin", "fg-02.bin", "fg-03.bin"])
+    (pack / "fg-02.bin").unlink()
+    (pack / "fg-03.bin").unlink()
+    dest = sandbox / "out"
+
+    code = unfit.main([str(pack), "-d", str(dest), *tool_args, *flags])
+    captured = capsys.readouterr()
+
+    assert code == 2
+    assert "incomplete, fg-02.bin and fg-03.bin missing in" in captured.err
+    assert "--allow-partial" in captured.err
+    assert "fg-01.bin: ok" not in captured.out
+    assert not dest.exists()
+
+
 def test_allow_partial_skips_bad_required_volume(
     sandbox: Path,
     make_pack: Callable[[str, Sequence[str]], Path],
