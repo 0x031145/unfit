@@ -85,6 +85,48 @@ def test_quiet_hides_extractor_output(
     assert "bins: 1 ok" in captured.out
 
 
+@pytest.mark.parametrize(
+    ("flags", "files"),
+    [([], "1 files verified"), (["--skip-verify"], "files not verified")],
+)
+def test_a_successful_run_ends_with_a_summary(
+    sandbox: Path,
+    pack: Path,
+    tool_args: list[str],
+    capsys: pytest.CaptureFixture[str],
+    flags: list[str],
+    files: str,
+) -> None:
+    dest = sandbox / "game"
+
+    code = unfit.main([str(pack), "-d", str(dest), *tool_args, "--no-progress", *flags])
+    output = capsys.readouterr().out
+
+    assert code == 0
+    assert output.endswith(f"done: 1 of 1 volume(s) unpacked, {files}\n")
+
+
+@pytest.mark.parametrize(
+    ("unpacked", "finished", "expected"),
+    [
+        (
+            unfit.UnpackResult(3),
+            unfit.FinishResult(0, None),
+            "the extractor stopped with status 3",
+        ),
+        (
+            unfit.UnpackResult(0),
+            unfit.FinishResult(1, unfit.VerifyReport(total=1, missing=["a.pak"])),
+            "post-install steps failed, 0 bad and 1 missing file(s)",
+        ),
+    ],
+)
+def test_describe_failure_names_every_failed_step(
+    unpacked: unfit.UnpackResult, finished: unfit.FinishResult, expected: str
+) -> None:
+    assert unfit.describe_failure(unpacked, finished) == expected
+
+
 def test_dry_run_allows_a_non_empty_destination(
     sandbox: Path,
     pack: Path,

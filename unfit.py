@@ -1381,7 +1381,7 @@ def repair_layout(dest: Path, manifest: Mapping[str, str] | None = None) -> None
     apply_moves(moves)
 
 
-def post_extract_verify(dest: Path, bar: ProgressBar) -> int:
+def post_extract_verify(dest: Path, bar: ProgressBar) -> VerifyReport | None:
     """Repair misplaced files, then verify the destination against FitGirl's list.
 
     Args:
@@ -1389,14 +1389,14 @@ def post_extract_verify(dest: Path, bar: ProgressBar) -> int:
         bar: Progress renderer for hashing.
 
     Returns:
-        Process exit code: 0 when everything verified, 1 otherwise.
+        Which files matched, differed or were missing; None without a manifest.
     """
     manifest = destination_manifest(dest)
     if manifest is None:
         print(
             "no _Redist/fitgirl.md5 to verify against; skipping post-extraction check"
         )
-        return 0
+        return None
 
     repair_layout(dest, manifest)
     report = verify_against_manifest(dest, manifest, bar)
@@ -1405,7 +1405,7 @@ def post_extract_verify(dest: Path, bar: ProgressBar) -> int:
         print(f"  BAD     {entry.path}: expected {entry.expected}, got {entry.actual}")
     for relative in report.missing:
         print(f"  MISSING {relative}")
-    return 0 if report.clean else 1
+    return report
 
 
 # --- FitGirl post-install scripts -------------------------------------------
@@ -5778,7 +5778,7 @@ def retry_with_tools(
     failed: Sequence[str],
     tool_dirs: Sequence[Path],
     tool_files: Sequence[Path] = (),
-) -> int:
+) -> list[str]:
     """Unpack failed volumes again, with the tools next to the extractor.
 
     Args:
@@ -5788,7 +5788,7 @@ def retry_with_tools(
         tool_files: Unpacked tool programs that arc.ini runs by bare name.
 
     Returns:
-        0 when every retried volume unpacked, 1 otherwise.
+        The volumes that failed again.
 
     Raises:
         UnfitError: When the staging folder cannot be prepared.
@@ -5801,7 +5801,7 @@ def retry_with_tools(
         [f"{folder.name}\\" for folder in tool_dirs]
         + [tool_file.name for tool_file in tool_files]
     )
-    retry_failed = False
+    still_failed: list[str] = []
     try:
         extractor = staging / session.tools.extractor.name
         shutil.copy2(session.tools.extractor, extractor)
@@ -5810,7 +5810,10 @@ def retry_with_tools(
         for tool_file in tool_files:
             shutil.copy2(tool_file, staging / tool_file.name)
         for volume in failed:
-            print(f"retrying {volume} with the installer tools {names}")
+            print(
+                f"first attempt failed, retrying {volume} with the installer "
+                f"tools {names}"
+            )
             again: list[str] = []
             code = session.unpack(extractor, (volume,), again)
             if code != 0 or again:
@@ -5820,10 +5823,12 @@ def retry_with_tools(
                     code,
                     ", ".join(again) or "none",
                 )
-                retry_failed = True
+                still_failed.append(volume)
+            else:
+                print(f"{volume}: retry succeeded")
     finally:
         remove_tree(staging)
-    return 1 if retry_failed else 0
+    return still_failed
 
 
 # --- thread counts the installer writes into arc.ini -------------------------
@@ -6014,7 +6019,7 @@ class FilledTools:
 
 def retry_with_filled_tools(
     session: ExtractSession, failed: Sequence[str], tools: FilledTools
-) -> int:
+) -> list[str]:
     """Unpack failed volumes again with the thread counts filled in.
 
     The tools go back where the extractor had them, so the paths it filled
@@ -6027,7 +6032,7 @@ def retry_with_filled_tools(
         tools: The kept tools folder, the fills, and any unpacked tools.
 
     Returns:
-        0 when every retried volume unpacked, 1 otherwise.
+        The volumes that failed again.
 
     Raises:
         UnfitError: When the work folder cannot be prepared.
@@ -6038,7 +6043,7 @@ def retry_with_filled_tools(
     if not remove_tree(work):
         raise UnfitError(f"cannot clear {work} for the retry")
     filled = ", ".join(f"{fill.token} in {fill.file}" for fill in tools.fills)
-    retry_failed = False
+    still_failed: list[str] = []
     try:
         shutil.copytree(tools.held, folder)
         (dest / EXTRACTOR_TEMP).mkdir(parents=True)
@@ -6048,12 +6053,17 @@ def retry_with_filled_tools(
         for tool_file in tools.tool_files:
             shutil.copy2(tool_file, folder / tool_file.name)
         for volume in failed:
-            print(f"retrying {volume} with {filled} filled in, as the installer does")
-            if not run_worker(session, volume, folder):
-                retry_failed = True
+            print(
+                f"first attempt failed, retrying {volume} with {filled} filled in, "
+                "as the installer does"
+            )
+            if run_worker(session, volume, folder):
+                print(f"{volume}: retry succeeded")
+            else:
+                still_failed.append(volume)
     finally:
         remove_tree(work)
-    return 1 if retry_failed else 0
+    return still_failed
 
 
 def run_worker(session: ExtractSession, volume: str, tools: Path) -> bool:
@@ -6214,7 +6224,7 @@ def ensure_free_space(dest: Path, total: int) -> None:
 
 def retry_failed_volumes(
     session: ExtractSession, failed: Sequence[str], tools: FilledTools
-) -> int:
+) -> list[str]:
     """Retry failed volumes the way that fits what was left behind.
 
     Args:
@@ -6223,8 +6233,8 @@ def retry_failed_volumes(
         tools: Kept tools, pending thread-count fills and unpacked tools.
 
     Returns:
-        0 when every retried volume unpacked, 1 otherwise; a retry that
-        cannot even be prepared counts as failed, like the volume itself.
+        The volumes that failed again; all of them when the retry cannot
+        even be prepared.
     """
     try:
         if tools.fills:
@@ -6232,10 +6242,24 @@ def retry_failed_volumes(
         return retry_with_tools(session, failed, tools.tool_dirs, tools.tool_files)
     except (UnfitError, OSError) as error:
         LOGGER.error("retry of %s failed: %s", ", ".join(failed), error)
-        return 1
+        return list(failed)
 
 
-def unpack_volumes(session: ExtractSession) -> int:
+@dataclasses.dataclass(frozen=True)
+class UnpackResult:
+    """How unpacking the volumes went.
+
+    ``failed`` names the volumes that did not unpack, ``retried`` those that
+    unpacked on the second attempt. ``code`` can be non-zero without a failed
+    volume, when the extractor itself stopped with an error.
+    """
+
+    code: int
+    failed: tuple[str, ...] = ()
+    retried: tuple[str, ...] = ()
+
+
+def unpack_volumes(session: ExtractSession) -> UnpackResult:
     """Unpack every volume, retrying those that failed for a known reason.
 
     A volume is retried when another volume unpacked a tool that arc.ini
@@ -6246,13 +6270,15 @@ def unpack_volumes(session: ExtractSession) -> int:
         session: The extraction run.
 
     Returns:
-        0 when every volume unpacked, otherwise the failing exit code.
+        The exit code (0 when every volume unpacked) and the volumes that
+        failed or needed a retry.
 
     Raises:
         UnfitError: When a staging folder cannot be cleared.
     """
     dest = session.options.dest
     failed: list[str] = []
+    retried: tuple[str, ...] = ()
     held = STATE_DIR / "staging" / f"{os.getpid()}-installer-tools"
     tools_catcher = PreparedToolsCatcher(dest, held)
     if not remove_tree(held):
@@ -6273,11 +6299,14 @@ def unpack_volumes(session: ExtractSession) -> int:
             pending_fills(held, session.thread_fills) if tools_catcher.caught else []
         )
         if failed and (fills or tool_dirs or tool_files):
-            code = retry_failed_volumes(
+            still_failed = retry_failed_volumes(
                 session,
                 failed,
                 FilledTools(held, tuple(fills), tuple(tool_dirs), tuple(tool_files)),
             )
+            retried = tuple(name for name in failed if name not in still_failed)
+            failed = still_failed
+            code = 1 if failed else 0
         elif failed:
             LOGGER.warning(
                 "no installer tools from arc.ini were unpacked and no arc.ini "
@@ -6290,7 +6319,7 @@ def unpack_volumes(session: ExtractSession) -> int:
         remove_tool_dirs(dest, tool_dirs, tool_files, session.keep)
     else:
         LOGGER.error("extraction failed (status %s)", code)
-    return code
+    return UnpackResult(code, tuple(failed), retried)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -6308,9 +6337,29 @@ class FinishSteps:
     keep: frozenset[str] = frozenset()
 
 
+@dataclasses.dataclass(frozen=True)
+class FinishResult:
+    """How the finishing steps went.
+
+    ``report`` is None when the files were not verified.
+    """
+
+    post_code: int
+    report: VerifyReport | None
+
+    @property
+    def ok(self) -> bool:
+        """Tell whether every step that ran succeeded.
+
+        Returns:
+            True when post-install worked and no verified file was wrong.
+        """
+        return self.post_code == 0 and (self.report is None or self.report.clean)
+
+
 def finish_destination(
     dest: Path, wine: Path, bar: ProgressBar, steps: FinishSteps
-) -> int:
+) -> FinishResult:
     """Repair the layout, replay post-install steps and verify.
 
     Args:
@@ -6322,7 +6371,7 @@ def finish_destination(
             against ``_Redist/fitgirl.md5``, and how to get the extractor.
 
     Returns:
-        0 when every enabled step succeeded, 1 otherwise.
+        The post-install exit code and the verification report.
     """
     post_code = 0
     if steps.post_install:
@@ -6330,14 +6379,15 @@ def finish_destination(
         post_code = run_post_install(
             dest, wine, setup=steps.setup, extractor=steps.extractor
         )
-    verify_code = post_extract_verify(dest, bar) if steps.verify else 0
-    if steps.post_install and steps.verify and post_code == verify_code == 0:
+    report = post_extract_verify(dest, bar) if steps.verify else None
+    result = FinishResult(post_code, report)
+    if steps.post_install and steps.verify and result.ok:
         remove_temp_folders(dest, steps.setup, steps.keep)
     print(
         "note: _Redist installers, registry entries and shortcuts are not "
         "applied - run the redistributables if the game needs them"
     )
-    return 0 if post_code == 0 and verify_code == 0 else 1
+    return result
 
 
 def remove_temp_folders(
@@ -6389,6 +6439,56 @@ def remove_temp_folders(
         print(f"removed the installer's temp folder(s) {', '.join(removed)}")
 
 
+def describe_success(
+    unpacked: UnpackResult, finished: FinishResult, usable: int, total: int
+) -> str:
+    """Sum up a run in which everything worked.
+
+    Args:
+        unpacked: How unpacking went.
+        finished: How the finishing steps went.
+        usable: Number of volumes that were unpacked.
+        total: That number plus the volumes skipped as unusable.
+
+    Returns:
+        One line with the volumes, retries and verified files.
+    """
+    retried = (
+        f" ({', '.join(unpacked.retried)} needed a retry)" if unpacked.retried else ""
+    )
+    files = (
+        "files not verified"
+        if finished.report is None
+        else f"{finished.report.total} files verified"
+    )
+    return f"{usable} of {total} volume(s) unpacked{retried}, {files}"
+
+
+def describe_failure(unpacked: UnpackResult, finished: FinishResult) -> str:
+    """Sum up what went wrong in a run.
+
+    Args:
+        unpacked: How unpacking went.
+        finished: How the finishing steps went.
+
+    Returns:
+        One line naming every step that failed.
+    """
+    problems: list[str] = []
+    if unpacked.failed:
+        problems.append(f"{', '.join(unpacked.failed)} did not unpack")
+    elif unpacked.code != 0:
+        problems.append(f"the extractor stopped with status {unpacked.code}")
+    if finished.post_code != 0:
+        problems.append("post-install steps failed")
+    if finished.report is not None and not finished.report.clean:
+        problems.append(
+            f"{len(finished.report.bad)} bad and "
+            f"{len(finished.report.missing)} missing file(s)"
+        )
+    return ", ".join(problems)
+
+
 def run_extract(
     pack: PackFiles, tools: Toolchain, options: RunOptions, bar: ProgressBar
 ) -> int:
@@ -6429,14 +6529,14 @@ def run_extract(
             read_thread_fills(pack.setup),
             keep,
         )
-        code = unpack_volumes(session)
-    finish_code = finish_destination(
+        unpacked = unpack_volumes(session)
+    finished = finish_destination(
         options.dest,
         tools.wine,
         bar,
         FinishSteps(
             setup=pack.setup,
-            post_install=code == 0 and not options.skip_post_install,
+            post_install=unpacked.code == 0 and not options.skip_post_install,
             verify=not options.skip_verify,
             extractor=lambda: tools.extractor,
             keep=keep,
@@ -6447,7 +6547,17 @@ def run_extract(
             "note: partial extraction - skipped unusable volume(s): "
             f"{', '.join(exclude)}; missing or broken files may come from them"
         )
-    return 0 if code == 0 and finish_code == 0 else 1
+    if unpacked.code != 0 or not finished.ok:
+        LOGGER.error(
+            "failed: %s (log: %s)",
+            describe_failure(unpacked, finished),
+            options.log_path,
+        )
+        return 1
+    count = len(usable)
+    summary = describe_success(unpacked, finished, count, count + len(exclude))
+    print(f"done: {summary}")
+    return 0
 
 
 def run_finish(dest: Path, wine: Path, bar: ProgressBar, steps: FinishSteps) -> int:
@@ -6468,7 +6578,7 @@ def run_finish(dest: Path, wine: Path, bar: ProgressBar, steps: FinishSteps) -> 
     """
     if not dest.is_dir():
         raise UnfitError(f"not a directory: {dest}")
-    code = finish_destination(dest, wine, bar, steps)
+    code = 0 if finish_destination(dest, wine, bar, steps).ok else 1
     if code != 0 and steps.setup is None and steps.post_install:
         print(
             "note: commands in the pack's setup.exe were not checked; to replay "

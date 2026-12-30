@@ -191,6 +191,10 @@ def test_failed_volume_is_retried_with_the_tools_next_to_the_extractor(
     assert not (dest / unfit.TOOL_STAGING_DIR).exists()
     assert "removed installer tools tools\\" in output
     assert "1 ok, 0 bad, 0 missing" in output
+    assert "fg-01.bin: retry succeeded" in output
+    assert output.endswith(
+        "done: 2 of 2 volume(s) unpacked (fg-01.bin needed a retry), 1 files verified\n"
+    )
 
 
 def test_overwrite_keeps_a_tool_folder_that_was_there_before(
@@ -352,6 +356,9 @@ def test_retry_diagnostics_when_manifest_matches(
         f"reported failures: {reported}"
     ) in output.err
     assert "extraction failed (status 1)" in output.err
+    assert "failed: fg-01.bin did not unpack (log: " in output.err
+    assert "retry succeeded" not in output.out
+    assert "done:" not in output.out
     assert output.out.count("retrying fg-01.bin with the installer tools") == 1
 
 
@@ -455,6 +462,10 @@ def test_failed_volume_is_retried_with_the_thread_count_filled_in(
     assert not (dest / unfit.EXTRACTOR_WORK_DIR).exists()
     assert not list((sandbox / "state/staging").glob("*")), "the copy is removed"
     assert "1 ok, 0 bad, 0 missing" in output
+    assert "fg-01.bin: retry succeeded" in output
+    assert output.endswith(
+        "done: 2 of 2 volume(s) unpacked (fg-01.bin needed a retry), 1 files verified\n"
+    )
 
 
 def test_a_failing_worker_retry_fails_the_run(
@@ -472,9 +483,11 @@ def test_a_failing_worker_retry_fails_the_run(
     run = make_runner(make_pack, make_wine, extractor_stub, script)
 
     code = run(sandbox / "game")
-    errors = capsys.readouterr().err
+    output, errors = capsys.readouterr()
 
     assert code == 1
+    assert "failed: fg-01.bin did not unpack, 1 bad and 0 missing file(s)" in errors
+    assert "done:" not in output
     assert "retry for fg-01.bin: worker exit code 0, result -1" in errors
     assert "archive data corrupted" in errors
     assert not (sandbox / "game" / unfit.EXTRACTOR_WORK_DIR).exists()

@@ -192,7 +192,14 @@ unpacking 2 volume(s), 23.41 GiB into /home/user/Games/Some Game
 ...
 verified 1843 files: 1843 ok, 0 bad, 0 missing
 note: _Redist installers, registry entries and shortcuts are not applied - run the redistributables if the game needs them
+done: 2 of 2 volume(s) unpacked, 1843 files verified
 ```
+
+The last line tells how the run went: `done:` when everything worked, or
+`failed:` with what went wrong and where the log is. The extractor can
+report a volume as failed or corrupted that unfit then unpacks on a second
+attempt (see [How it works](#how-it-works)); the last line names it as
+`needed a retry`.
 
 ### Options
 
