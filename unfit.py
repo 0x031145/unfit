@@ -5837,16 +5837,23 @@ def retry_with_tools(
 # which replaces every ``fgrplc`` in arc.ini with the number of CPU threads
 # plus -1 (``bzip3.exe -dc -j fgrplc``). fitgirl-extractor only fills in
 # ``{app}``, ``{tmp}`` and ``{src}``, so a volume whose decompressor reads such
-# an option fails with "archive data corrupted". The extractor deletes its
-# prepared tools folder when it exits, so unfit copies it once the first
-# volume starts, fills in the counts, and unpacks the failed volumes again
-# with the extractor's worker mode, which runs unarc.dll on one archive with
-# a given tools folder and arc.ini.
+# an option fails with "archive data corrupted".
+#
+# The extractor writes its .ini files before it logs the first line after
+# "Unpacking installer files", never changes them later, and starts a new
+# process per volume that reads arc.ini. So unfit fills in the counts at that
+# line, before the first volume starts. Nothing makes the extractor wait for
+# that, so failed volumes are still retried: the extractor deletes its tools
+# folder when it exits, but unfit copies it once the first volume starts, and
+# unpacks the failed volumes with the extractor's worker mode, which runs
+# unarc.dll on one archive with a given tools folder and arc.ini.
 
 THREAD_FILL_TOOL = "{tmp}\\fnr.exe"
 THREAD_FILL_ARGS = re.compile(r"^\s*([^\s\\/:]+)\s+(\w+)\s+([-+]?\d+)\s*$")
 EXTRACTOR_TOOLS = PurePosixPath(EXTRACTOR_WORK_DIR, "setup/tmp")
 EXTRACTOR_TEMP = PurePosixPath(EXTRACTOR_WORK_DIR, "tmp")
+EXTRACTOR_LOG_PREFIX = "==> "
+EXTRACTOR_SETUP_START = "==> Unpacking installer files from "
 # The extractor announces each volume, but also the installer files it
 # unpacks first, before its tools folder exists.
 EXTRACTOR_VOLUME_START = re.compile(r"==> Unpacking (\S.*\.bin)\s*$", re.IGNORECASE)
@@ -5929,6 +5936,9 @@ def pending_fills(tools: Path, fills: Sequence[ThreadFill]) -> list[ThreadFill]:
 def apply_thread_fills(tools: Path, fills: Sequence[ThreadFill]) -> None:
     """Write the thread counts into the files, as ``fnr.exe`` does.
 
+    Each file is replaced in one step, so a program that opens it meanwhile
+    reads either the old or the new content, never a part.
+
     Args:
         tools: The tools folder to change.
         fills: Fills from :func:`pending_fills`.
@@ -5936,7 +5946,21 @@ def apply_thread_fills(tools: Path, fills: Sequence[ThreadFill]) -> None:
     for fill in fills:
         path = resolve_case_insensitive(tools, fill.file)
         data = path.read_bytes().replace(fill.token.encode(), fill.value.encode())
-        path.write_bytes(data)
+        partial = path.with_name(f"{path.name}.unfit")
+        partial.write_bytes(data)
+        partial.replace(path)
+
+
+def describe_fills(fills: Sequence[ThreadFill]) -> str:
+    """Name the tokens and their files for a message.
+
+    Args:
+        fills: The fills to name.
+
+    Returns:
+        For example ``fgrplc in arc.ini``.
+    """
+    return ", ".join(f"{fill.token} in {fill.file}" for fill in fills)
 
 
 def starts_volume(line: str) -> bool:
@@ -5950,6 +5974,49 @@ def starts_volume(line: str) -> bool:
         including ``==> Unpacking installer files from setup.exe``.
     """
     return EXTRACTOR_VOLUME_START.match(line.strip()) is not None
+
+
+class ThreadFiller:
+    """Fill thread counts into the running extractor's tools folder.
+
+    ``filled`` holds the fills that were written.
+    """
+
+    def __init__(
+        self, dest: Path, fills: Sequence[ThreadFill], bar: ProgressBar
+    ) -> None:
+        """Prepare to write ``fills`` below ``dest``, clearing ``bar`` to report."""
+        self._tools = dest / EXTRACTOR_TOOLS
+        self._fills = fills
+        self._bar = bar
+        self._setup_started = False
+        self._tried = False
+        self.filled: tuple[ThreadFill, ...] = ()
+
+    def on_line(self, line: str) -> None:
+        """Fill in the counts once the extractor has written its .ini files.
+
+        Args:
+            line: One line of extractor output.
+        """
+        if self._tried or not self._fills:
+            return
+        if line.startswith(EXTRACTOR_SETUP_START):
+            self._setup_started = True
+            return
+        if not self._setup_started or not line.startswith(EXTRACTOR_LOG_PREFIX):
+            return
+        self._tried = True
+        try:
+            pending = pending_fills(self._tools, self._fills)
+            apply_thread_fills(self._tools, pending)
+        except (UnfitError, OSError) as error:
+            LOGGER.warning("cannot fill in thread counts before unpacking: %s", error)
+            return
+        self.filled = tuple(pending)
+        if pending:
+            self._bar.clear()
+            print(f"filled in {describe_fills(pending)}, as the installer does")
 
 
 class PreparedToolsCatcher:
@@ -6042,7 +6109,7 @@ def retry_with_filled_tools(
     folder = dest / EXTRACTOR_TOOLS
     if not remove_tree(work):
         raise UnfitError(f"cannot clear {work} for the retry")
-    filled = ", ".join(f"{fill.token} in {fill.file}" for fill in tools.fills)
+    filled = describe_fills(tools.fills)
     still_failed: list[str] = []
     try:
         shutil.copytree(tools.held, folder)
@@ -6262,9 +6329,10 @@ class UnpackResult:
 def unpack_volumes(session: ExtractSession) -> UnpackResult:
     """Unpack every volume, retrying those that failed for a known reason.
 
-    A volume is retried when another volume unpacked a tool that arc.ini
-    runs, or when the install script fills thread counts into arc.ini that
-    the extractor left as placeholders.
+    Thread counts that the install script fills into arc.ini are filled in
+    before the first volume starts. A volume is retried when there were such
+    counts, in case the extractor read arc.ini too early, or when another
+    volume unpacked a tool that arc.ini runs.
 
     Args:
         session: The extraction run.
@@ -6281,12 +6349,14 @@ def unpack_volumes(session: ExtractSession) -> UnpackResult:
     retried: tuple[str, ...] = ()
     held = STATE_DIR / "staging" / f"{os.getpid()}-installer-tools"
     tools_catcher = PreparedToolsCatcher(dest, held)
+    filler = ThreadFiller(dest, session.thread_fills, session.progress.bar)
     if not remove_tree(held):
         raise UnfitError(f"cannot clear {held}")
     try:
         with ArcIniCatcher(dest) as catcher:
 
             def observer(line: str) -> None:
+                filler.on_line(line)
                 catcher.on_line(line)
                 if session.thread_fills:
                     tools_catcher.on_line(line)
@@ -6296,7 +6366,9 @@ def unpack_volumes(session: ExtractSession) -> UnpackResult:
         tool_dirs = find_tool_dirs(dest, parse_arc_tool_dirs(text)) if text else []
         tool_files = find_tool_files(dest, parse_arc_tool_files(text)) if text else []
         fills = (
-            pending_fills(held, session.thread_fills) if tools_catcher.caught else []
+            [*filler.filled, *pending_fills(held, session.thread_fills)]
+            if tools_catcher.caught
+            else []
         )
         if failed and (fills or tool_dirs or tool_files):
             still_failed = retry_failed_volumes(
@@ -6309,8 +6381,8 @@ def unpack_volumes(session: ExtractSession) -> UnpackResult:
             code = 1 if failed else 0
         elif failed:
             LOGGER.warning(
-                "no installer tools from arc.ini were unpacked and no arc.ini "
-                "placeholders were left, so the failed volume(s) were not retried"
+                "no installer tools from arc.ini were unpacked and arc.ini had "
+                "no placeholders, so the failed volume(s) were not retried"
             )
             code = code or 1
     finally:

@@ -290,9 +290,10 @@ user namespaces), and on macOS, unfit warns and runs unsandboxed;
 3. Runs `fitgirl-extractor --list` to learn the exact unpacked size, creates
    the destination, then checks free space.
 4. Unpacks with `--skip-bin-check --skip-verify`, streaming the extractor's
-   output and logging it (see [Files](#files)).
-5. Retries volumes that failed because they need a tool from another volume
-   or a filled-in thread count (below).
+   output and logging it (see [Files](#files)). Thread counts that `arc.ini`
+   needs are filled in before the first volume starts (below).
+5. Retries volumes that failed because they need a tool from another volume,
+   or a thread count that was filled in too late (below).
 6. Repairs the layout, replays post-install scripts and install-script
    commands (all below).
 7. Verifies the result against `_Redist/fitgirl.md5`, hashing up to eight
@@ -365,14 +366,20 @@ extractor fills in only `{app}`, `{tmp}` and `{src}`, so a volume that needs
 such a decompressor fails with `archive data corrupted (decompression fails)`
 (the next stage, e.g. srep, then reports `Not an SREP compressed file`).
 
-When the install script runs `fnr.exe` like that, unfit copies the
-extractor's prepared tools folder (`DEST/.fgtmp/setup/tmp`) as soon as the
-first volume starts. If volumes fail and a token is still in its file, it
-puts the copy back where the extractor had it, fills in the count as
-`fnr.exe` does, and unpacks each failed volume again with the extractor's
-`--worker` mode, which runs `unarc.dll` on one archive with a given tools
-folder and `arc.ini`. That mode is internal to fitgirl-extractor; unfit uses
-the pinned version only.
+When the install script runs `fnr.exe` like that, unfit fills in the count
+itself, in the extractor's prepared tools folder (`DEST/.fgtmp/setup/tmp`).
+The extractor is done with `arc.ini` when it logs the first line after
+`Unpacking installer files`, and each volume is unpacked by a new process
+that reads the file again, so the count is there before the first volume
+starts.
+
+The extractor does not wait for this, so there is a second line of defence:
+unfit copies the tools folder as soon as the first volume starts. If volumes
+fail in a pack with such a count, it puts the copy back where the extractor
+had it, with the count filled in, and unpacks each failed volume again with
+the extractor's `--worker` mode, which runs `unarc.dll` on one archive with a
+given tools folder and `arc.ini`. That mode is internal to
+fitgirl-extractor; unfit uses the pinned version only.
 
 ### Post-install scripts
 

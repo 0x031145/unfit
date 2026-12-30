@@ -363,9 +363,9 @@ def test_retry_diagnostics_when_manifest_matches(
 
 
 # Stand-in for wine + fitgirl-extractor, shaped like a repack whose install
-# script fills a thread count into arc.ini: fg-01.bin only unpacks with an
-# arc.ini that has no "fgrplc" left, which the extractor never fills, so only
-# a retry through the worker mode with a filled copy of its tools succeeds.
+# script fills a thread count into arc.ini, and whose extractor always reads
+# arc.ini before unfit has filled it in: fg-01.bin fails at first, and only a
+# retry through the worker mode with a filled copy of the tools succeeds.
 FAKE_WINE_FILL = r"""#!/usr/bin/env python3
 import hashlib
 import os
@@ -436,6 +436,16 @@ shutil.rmtree(dest / ".fgtmp")
 raise SystemExit(code)
 """
 
+# The same repack, but the extractor reads arc.ini after unfit has handled the
+# volume line, as the real one does.
+FAKE_WINE_FILL_IN_TIME = FAKE_WINE_FILL.replace(
+    'if volume == "fg-01.bin":',
+    'if volume == "fg-01.bin" and b"fgrplc" not in (work / "arc.ini").read_bytes():\n'
+    '        (dest / "game.pak").write_bytes(b"game data")\n'
+    '        print(f"==> {volume}: 1 files in 0 s")\n'
+    '    elif volume == "fg-01.bin":',
+)
+
 FILL_LITERALS = ["{tmp}\\", "/C ", "{tmp}\\fnr.exe", " arc.ini fgrplc -1", "{cmd}"]
 
 
@@ -466,6 +476,75 @@ def test_failed_volume_is_retried_with_the_thread_count_filled_in(
     assert output.endswith(
         "done: 2 of 2 volume(s) unpacked (fg-01.bin needed a retry), 1 files verified\n"
     )
+
+
+def test_thread_count_is_filled_in_before_the_first_volume(
+    sandbox: Path,
+    make_pack: Callable[[str, Sequence[str]], Path],
+    make_wine: Callable[[str], Path],
+    extractor_stub: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    fills = tuple(unfit.parse_thread_fills(FILL_LITERALS))
+    monkeypatch.setattr(unfit, "read_thread_fills", lambda _setup: fills)
+    run = make_runner(make_pack, make_wine, extractor_stub, FAKE_WINE_FILL_IN_TIME)
+    dest = sandbox / "game"
+
+    code = run(dest)
+    output = capsys.readouterr().out
+
+    assert code == 0, output
+    assert "filled in fgrplc in arc.ini, as the installer does" in output
+    assert "retry" not in output
+    assert "failed" not in output
+    assert (dest / "game.pak").read_bytes() == b"game data"
+    assert output.endswith("done: 2 of 2 volume(s) unpacked, 1 files verified\n")
+
+
+def test_thread_filler_waits_until_the_installer_files_are_ready(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(os, "cpu_count", lambda: 8)
+    tools = tmp_path / unfit.EXTRACTOR_TOOLS
+    tools.mkdir(parents=True)
+    config = tools / "arc.ini"
+    config.write_bytes(b"-j fgrplc")
+    fills = [unfit.ThreadFill("arc.ini", "fgrplc", -1)]
+    filler = unfit.ThreadFiller(tmp_path, fills, unfit.ProgressBar(enabled=False))
+
+    for line in (
+        "==> Running under Wine 11.0\n",
+        "==> Unpacking installer files from setup.exe\n",
+        "some innoextract warning\n",
+    ):
+        filler.on_line(line)
+    early = config.read_bytes()
+    filler.on_line("==> Filled installer placeholders in CLS.ini\n")
+
+    assert early == b"-j fgrplc"
+    assert config.read_bytes() == b"-j 7"
+    assert filler.filled == tuple(fills)
+    assert [entry.name for entry in tools.iterdir()] == ["arc.ini"]
+
+
+def test_thread_filler_leaves_the_retry_to_help_when_it_cannot_write(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    def refuse(_tools: Path, _fills: Sequence[unfit.ThreadFill]) -> None:
+        raise PermissionError("read-only")
+
+    monkeypatch.setattr(unfit, "apply_thread_fills", refuse)
+    fills = [unfit.ThreadFill("arc.ini", "fgrplc", -1)]
+    filler = unfit.ThreadFiller(tmp_path, fills, unfit.ProgressBar(enabled=False))
+
+    filler.on_line("==> Unpacking installer files from setup.exe\n")
+    filler.on_line("==> Unpacking fg-01.bin\n")
+
+    assert filler.filled == ()
+    assert "cannot fill in thread counts before unpacking: read-only" in caplog.text
 
 
 def test_a_failing_worker_retry_fails_the_run(
