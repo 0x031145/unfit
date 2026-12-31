@@ -334,8 +334,9 @@ user namespaces), and on macOS, unfit warns and runs unsandboxed;
 4. Unpacks with `--skip-bin-check --skip-verify`, streaming the extractor's
    output and logging it (see [Files](#files)). Thread counts that `arc.ini`
    needs are filled in before the first volume starts (below).
-5. Retries volumes that failed because they need a tool from another volume,
-   or a thread count that was filled in too late (below).
+5. Retries every volume that failed once, with the tools and thread counts it
+   may have missed (below). That also helps when a decompressor crashed at
+   random, which happens under Wine.
 6. Repairs the layout, replays post-install scripts and install-script
    commands (all below).
 7. Verifies the result against `_Redist/fitgirl.md5`, hashing up to eight

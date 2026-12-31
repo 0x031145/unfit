@@ -277,8 +277,50 @@ def test_a_failed_volume_fails_the_run_even_when_the_extractor_exits_0(
         ]
     )
 
+    output, errors = capsys.readouterr()
+
     assert code == 1
-    assert "were not retried" in capsys.readouterr().err
+    assert output.count("first attempt failed, retrying fg-01.bin\n") == 1
+    assert "failed: fg-01.bin did not unpack" in errors
+
+
+def test_a_volume_that_failed_for_no_known_reason_is_retried_once(
+    sandbox: Path,
+    pack: Path,
+    make_wine: Callable[[str], Path],
+    extractor_stub: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    crash = (
+        'crashed = Path(__file__).with_name("crashed")\n'
+        "if not crashed.exists():\n"
+        "    crashed.touch()\n"
+        '    print("WARNING: fg-01.bin failed (result -1)")\n'
+        "    raise SystemExit(1)\n"
+    )
+    wine = make_wine(
+        FAKE_WINE.replace("payload = destination", f"{crash}payload = destination")
+    )
+
+    code = unfit.main(
+        [
+            str(pack),
+            "-d",
+            str(sandbox / "out"),
+            "--wine",
+            str(wine),
+            "--extractor",
+            str(extractor_stub),
+            "--no-progress",
+        ]
+    )
+    output = capsys.readouterr().out
+
+    assert code == 0, output
+    assert output.count("first attempt failed, retrying fg-01.bin\n") == 1
+    assert "fg-01.bin: retry succeeded" in output
+    assert "(fg-01.bin needed a retry)" in output
+    assert not (sandbox / "out" / unfit.TOOL_STAGING_DIR).exists()
 
 
 def test_optional_volume_does_not_block_extraction(

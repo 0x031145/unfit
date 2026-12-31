@@ -6332,7 +6332,7 @@ def retry_with_tools(
     Args:
         session: The extraction run.
         failed: Volumes that failed the first time.
-        tools: Unpacked tools that arc.ini runs.
+        tools: Unpacked tools that arc.ini runs, if any.
 
     Returns:
         The volumes that failed again.
@@ -6340,13 +6340,11 @@ def retry_with_tools(
     Raises:
         UnfitError: When the staging folder cannot be prepared.
     """
+    with_tools = f" with the installer tools {tools}" if tools else ""
     still_failed: list[str] = []
     with staged_extractor(session, tools) as extractor:
         for volume in failed:
-            print(
-                f"first attempt failed, retrying {volume} with the installer "
-                f"tools {tools}"
-            )
+            print(f"first attempt failed, retrying {volume}{with_tools}")
             again: list[str] = []
             code = session.unpack(extractor, (volume,), again)
             if code != 0 or again:
@@ -6963,13 +6961,14 @@ class VolumeRuns:
 
 
 def unpack_volumes(session: ExtractSession) -> UnpackResult:
-    """Unpack every volume, retrying those that failed for a known reason.
+    """Unpack every volume, retrying those that failed once.
 
     Volumes that the install script unpacks into its temp folder go first, so
     that a tool in them is there for the others. Thread counts that the script
-    fills into arc.ini are filled in before the first volume starts. A volume
-    is retried when there were such counts, in case the extractor read arc.ini
-    too early, or when another volume unpacked a tool that arc.ini runs.
+    fills into arc.ini are filled in before the first volume starts. A retry
+    has both as well, in case the extractor read arc.ini too early or another
+    volume unpacked a tool that arc.ini runs. It also helps when a decompressor
+    crashed at random, which happens under Wine.
 
     Args:
         session: The extraction run.
@@ -6996,19 +6995,13 @@ def unpack_volumes(session: ExtractSession) -> UnpackResult:
             if runs.tools_kept
             else []
         )
-        if failed and (fills or tools):
+        if failed:
             still_failed = retry_failed_volumes(
                 session, failed, FilledTools(held, tuple(fills), tools)
             )
             retried = tuple(name for name in failed if name not in still_failed)
             failed = still_failed
             code = 1 if failed else 0
-        elif failed:
-            LOGGER.warning(
-                "no installer tools from arc.ini were unpacked and arc.ini had "
-                "no placeholders, so the failed volume(s) were not retried"
-            )
-            code = code or 1
     finally:
         remove_tree(held)
     if code == 0:
