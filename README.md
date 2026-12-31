@@ -82,8 +82,8 @@ file is right.
 - Keeps its own Wine prefix, silences Wine's diagnostics, and shows progress
   from the destination's growth.
 - Unpacks DODI packs (`*.doi`) the same way.
-- Retries volumes that need a decompressor from another volume, or a thread
-  count the installer would have filled in.
+- Unpacks volumes that hold a decompressor for the others first, as the
+  installer does, and fills in the thread counts the installer would.
 - Repairs files that unpacked into the wrong folder.
 - Replays the pack's post-install scripts and the rebuild commands in its
   install script, without handing anything to `cmd.exe`, and undoes a failed
@@ -339,25 +339,31 @@ unpackcmd = tools\xtool.exe decode -t100p - - <stdin> <stdout>
 ```
 
 The installer unpacks that volume into its temp folder first. The extractor
-unpacks every volume into the game folder and runs `unarc.dll` from a temp
-folder it recreates on every run, so the main volume fails right away with
-`archive data corrupted (decompression fails)`.
+unpacks every volume into the game folder in name order, and runs `unarc.dll`
+from a temp folder it recreates on every run, so on its own it fails on the
+main volume with `archive data corrupted (decompression fails)`.
 
 A pack can also name the program with no folder at all, for example
 `unpackcmd = rpf.exe -t100p -m4g <stdin> <stdout>`, with `rpf.exe` shipped in
 one of the volumes and unpacked into the root of the game folder.
 
-unfit copies `arc.ini` out of the extractor's work folder when the first
-volume starts. If a volume fails and a folder that `arc.ini` runs tools from,
-or a program it runs by bare name (and that `_Redist/fitgirl.md5` does not
-list as game files), was unpacked, it:
+unfit reads in `setup.exe` which volumes the installer unpacks into its temp
+folder before the first one that goes into the game folder. It:
 
-1. puts a copy of `fitgirl-extractor.exe` and those folders and programs
-   into `DEST/.unfit-tools/` (Wine looks for a relative program name like
-   `tools\xtool.exe` or `rpf.exe` in the running exe's folder first),
-2. unpacks each failed volume again with that copy (`--only`),
-3. removes `.unfit-tools/` and, once everything unpacked, the tool folders
+1. unpacks those volumes first (`--only`), and copies `arc.ini` out of the
+   extractor's work folder when the first one starts,
+2. looks for unpacked folders that `arc.ini` runs tools from, and programs it
+   runs by bare name, that `_Redist/fitgirl.md5` does not list as game files,
+3. puts them and a copy of `fitgirl-extractor.exe` into `DEST/.unfit-tools/`
+   (Wine looks for a relative program name like `tools\xtool.exe` or `rpf.exe`
+   in the running exe's folder first),
+4. unpacks the other volumes with that copy (`--exclude`),
+5. removes `.unfit-tools/` and, once everything unpacked, the tool folders
    and programs from the game folder, where the installer never puts them.
+
+When `setup.exe` does not tell the order, all volumes are unpacked in name
+order. If one fails and another one held such tools, unfit does steps 2 and 3
+then and unpacks each failed volume again.
 
 ### Thread counts in arc.ini
 

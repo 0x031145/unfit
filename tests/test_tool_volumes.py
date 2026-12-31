@@ -77,7 +77,10 @@ if "--list" in args:
     raise SystemExit(0)
 dest = Path(args[args.index("-d") + 1])
 only = [args[index + 1] for index, arg in enumerate(args) if arg == "--only"]
-volumes = only or ["fg-01.bin", "fg-02.bin"]
+skipped = [args[index + 1] for index, arg in enumerate(args) if arg == "--exclude"]
+volumes = only or [
+    name for name in ["fg-01.bin", "fg-02.bin"] if name not in skipped
+]
 
 print("==> Unpacking installer files from setup.exe", flush=True)
 work = dest / ".fgtmp/setup/tmp"
@@ -195,6 +198,107 @@ def test_failed_volume_is_retried_with_the_tools_next_to_the_extractor(
     assert output.endswith(
         "done: 2 of 2 volume(s) unpacked (fg-01.bin needed a retry), 1 files verified\n"
     )
+
+
+# An install script that unpacks fg-02.bin into its temp folder, then the game.
+TOOLS_FIRST_LITERALS = (
+    "{tmp}\\arc.ini",
+    "{tmp}\\unarc.dll",
+    "{tmp}\\",
+    "{src}\\fg-02.bin",
+    "{tmp}\\arc.ini",
+    "{tmp}\\unarc.dll",
+    "{app}\\",
+    "{src}\\fg-01.bin",
+)
+
+
+@pytest.mark.parametrize(
+    ("script", "tool"), [(FAKE_WINE, "tools"), (FAKE_WINE_LOOSE, "rpf.exe")]
+)
+def test_a_tool_volume_is_unpacked_first_when_the_installer_does_so(
+    sandbox: Path,
+    make_pack: Callable[[str, Sequence[str]], Path],
+    make_wine: Callable[[str], Path],
+    extractor_stub: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    script: str,
+    tool: str,
+) -> None:
+    monkeypatch.setattr(unfit, "setup_literals", lambda *_key: TOOLS_FIRST_LITERALS)
+    run = make_runner(make_pack, make_wine, extractor_stub, script)
+    dest = sandbox / "game"
+
+    code = run(dest)
+    output = capsys.readouterr().out
+
+    assert code == 0, output
+    assert "unpacking fg-02.bin first, as the installer does" in output
+    assert output.index("Unpacking fg-02.bin") < output.index("Unpacking fg-01.bin")
+    assert output.count("==> Unpacking fg-0") == 2, "every volume is unpacked once"
+    assert "corrupted" not in output
+    assert "retry" not in output
+    assert (dest / "game.pak").read_bytes() == b"game data"
+    assert not (dest / tool).exists(), "installer tools leave the game folder"
+    assert not (dest / unfit.TOOL_STAGING_DIR).exists()
+    assert output.endswith("done: 2 of 2 volume(s) unpacked, 1 files verified\n")
+
+
+def test_dry_run_tells_which_volume_goes_first(
+    sandbox: Path,
+    make_pack: Callable[[str, Sequence[str]], Path],
+    make_wine: Callable[[str], Path],
+    extractor_stub: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(unfit, "setup_literals", lambda *_key: TOOLS_FIRST_LITERALS)
+    pack = make_pack("Tool Game [FitGirl Repack]", ["fg-01.bin", "fg-02.bin"])
+    tools = ["--wine", str(make_wine(FAKE_WINE)), "--extractor", str(extractor_stub)]
+
+    code = unfit.main([str(pack), "-d", str(sandbox / "game"), *tools, "--dry-run"])
+
+    assert code == 0
+    assert "a real run unpacks fg-02.bin first" in capsys.readouterr().out
+
+
+def test_a_stopped_extractor_ends_the_run_after_the_tool_volume(
+    sandbox: Path,
+    run_unfit: Callable[[Path], int],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(unfit, "setup_literals", lambda *_key: TOOLS_FIRST_LITERALS)
+    monkeypatch.setenv("FAKE_WINE_RETRY_CODE", "2")
+
+    code = run_unfit(sandbox / "game")
+    output, errors = capsys.readouterr()
+
+    assert code == 1
+    assert "Unpacking fg-01.bin" not in output
+    assert "failed: the extractor stopped with status 2" in errors
+
+
+def test_parse_lead_volumes_stops_at_the_first_game_volume() -> None:
+    late_tools = (*TOOLS_FIRST_LITERALS[4:], *TOOLS_FIRST_LITERALS[:4])
+
+    assert unfit.parse_lead_volumes(TOOLS_FIRST_LITERALS) == ["fg-02.bin"]
+    assert unfit.parse_lead_volumes(late_tools) == []
+    assert unfit.parse_lead_volumes(TOOLS_FIRST_LITERALS[:4]) == []
+
+
+def test_lead_volumes_are_only_those_this_run_unpacks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(unfit, "setup_literals", lambda *_key: TOOLS_FIRST_LITERALS)
+    setup = tmp_path / "setup.exe"
+    setup.write_bytes(b"stub")
+    game, tools = tmp_path / "fg-01.bin", tmp_path / "FG-02.bin"
+
+    assert unfit.read_lead_volumes(setup, [game, tools]) == ("FG-02.bin",)
+    assert unfit.read_lead_volumes(setup, [game]) == ()
+    assert unfit.read_lead_volumes(tmp_path / "missing.exe", [game, tools]) == ()
 
 
 def test_overwrite_keeps_a_tool_folder_that_was_there_before(

@@ -4376,6 +4376,50 @@ def parse_volume_unpack(
     return TempVolumeUnpack(origin, volume.group(1), first)
 
 
+def parse_lead_volumes(literals: Sequence[str]) -> list[str]:
+    r"""Find the volumes the install script unpacks into ``{tmp}`` before the game.
+
+    Args:
+        literals: String literals from :func:`installer_literals`.
+
+    Returns:
+        Volume names in script order, up to the first volume that goes into
+        the game folder; empty when no volume does.
+
+    Raises:
+        UnfitError: When a folder leaves the game folder.
+    """
+    lead: list[str] = []
+    for index in range(len(literals)):
+        action = parse_volume_unpack(literals, index, "setup.exe")
+        if isinstance(action, VolumeUnpack):
+            return lead
+        if action is not None:
+            lead.append(action.volume)
+    return []
+
+
+def read_lead_volumes(setup: Path, usable: Sequence[Path]) -> tuple[str, ...]:
+    """Name the volumes to unpack before the others, as the installer does.
+
+    Args:
+        setup: The pack's installer.
+        usable: The volumes this run unpacks.
+
+    Returns:
+        File names out of ``usable``; none when the setup header cannot be
+        read (logged).
+    """
+    try:
+        stat = setup.stat()
+        literals = setup_literals(setup, stat.st_mtime_ns, stat.st_size)
+        lead = {name.lower() for name in parse_lead_volumes(literals)}
+    except (UnfitError, OSError) as error:
+        LOGGER.debug("install script not read for the volume order: %s", error)
+        return ()
+    return tuple(path.name for path in usable if path.name.lower() in lead)
+
+
 def installer_workdir(literal: str, origin: str) -> str | None:
     r"""Read an ``{app}\FOLDER\`` literal: a folder inside the game folder.
 
@@ -5512,6 +5556,10 @@ def print_dry_run(
     if source != pack.pack_dir:
         print(f"would link the volumes as *{EXTRACTOR_VOLUME_SUFFIX} in {source}")
     print(f"would run: {shlex.join(command)}")
+    usable = [volume for volume in pack.volumes if volume.name not in exclude]
+    lead = read_lead_volumes(pack.setup, usable)
+    if lead:
+        print(f"note: a real run unpacks {', '.join(lead)} first, then the others")
     if dest.exists() and not dest.is_dir():
         print("note: destination is not a folder, a real run would fail")
     elif dest.is_dir() and any(dest.iterdir()) and not options.overwrite:
@@ -5802,7 +5850,8 @@ class ExtractSession:
 
     ``source`` is the folder handed to the extractor (see
     :func:`extractor_source`); ``keep`` names the entries that were in the
-    destination before unpacking, which cleanup never removes.
+    destination before unpacking, which cleanup never removes; ``lead`` names
+    the volumes that go first, see :func:`read_lead_volumes`.
     """
 
     source: Path
@@ -5812,6 +5861,7 @@ class ExtractSession:
     exclude: tuple[str, ...] = ()
     thread_fills: tuple[ThreadFill, ...] = ()
     keep: frozenset[str] = frozenset()
+    lead: tuple[str, ...] = ()
 
     def unpack(
         self,
@@ -5855,19 +5905,84 @@ class ExtractSession:
         )
 
 
+@dataclasses.dataclass(frozen=True)
+class VolumeTools:
+    """Tools that a volume put into the game folder and that arc.ini runs."""
+
+    folders: tuple[Path, ...] = ()
+    files: tuple[Path, ...] = ()
+
+    def __bool__(self) -> bool:
+        """Tell whether there are any."""
+        return bool(self.folders or self.files)
+
+    def __str__(self) -> str:
+        r"""Name them for a message, for example ``tools\, rpf.exe``."""
+        return ", ".join(
+            [f"{folder.name}\\" for folder in self.folders]
+            + [path.name for path in self.files]
+        )
+
+
+def find_volume_tools(dest: Path, arc_ini: str | None) -> VolumeTools:
+    """Find the unpacked tools that arc.ini runs.
+
+    Args:
+        dest: Unpacked folder.
+        arc_ini: Content of ``arc.ini``, or None when it was not seen.
+
+    Returns:
+        The tools; empty when there are none.
+    """
+    if not arc_ini:
+        return VolumeTools()
+    return VolumeTools(
+        tuple(find_tool_dirs(dest, parse_arc_tool_dirs(arc_ini))),
+        tuple(find_tool_files(dest, parse_arc_tool_files(arc_ini))),
+    )
+
+
+@contextlib.contextmanager
+def staged_extractor(session: ExtractSession, tools: VolumeTools) -> Iterator[Path]:
+    """Provide a copy of the extractor with the tools next to it.
+
+    Wine looks for a relative program name in the running exe's folder first.
+
+    Args:
+        session: The extraction run.
+        tools: The tools to put there.
+
+    Yields:
+        The extractor to run; its folder is removed afterwards.
+
+    Raises:
+        UnfitError: When the staging folder cannot be cleared.
+    """
+    staging = session.options.dest / TOOL_STAGING_DIR
+    if not remove_tree(staging):
+        raise UnfitError(f"cannot clear {staging}")
+    staging.mkdir()
+    try:
+        extractor = staging / session.tools.extractor.name
+        shutil.copy2(session.tools.extractor, extractor)
+        for folder in tools.folders:
+            shutil.copytree(folder, staging / folder.name)
+        for path in tools.files:
+            shutil.copy2(path, staging / path.name)
+        yield extractor
+    finally:
+        remove_tree(staging)
+
+
 def retry_with_tools(
-    session: ExtractSession,
-    failed: Sequence[str],
-    tool_dirs: Sequence[Path],
-    tool_files: Sequence[Path] = (),
+    session: ExtractSession, failed: Sequence[str], tools: VolumeTools
 ) -> list[str]:
     """Unpack failed volumes again, with the tools next to the extractor.
 
     Args:
         session: The extraction run.
         failed: Volumes that failed the first time.
-        tool_dirs: Unpacked tool folders that arc.ini runs programs from.
-        tool_files: Unpacked tool programs that arc.ini runs by bare name.
+        tools: Unpacked tools that arc.ini runs.
 
     Returns:
         The volumes that failed again.
@@ -5875,26 +5990,12 @@ def retry_with_tools(
     Raises:
         UnfitError: When the staging folder cannot be prepared.
     """
-    staging = session.options.dest / TOOL_STAGING_DIR
-    if not remove_tree(staging):
-        raise UnfitError(f"cannot clear {staging} for the retry")
-    staging.mkdir()
-    names = ", ".join(
-        [f"{folder.name}\\" for folder in tool_dirs]
-        + [tool_file.name for tool_file in tool_files]
-    )
     still_failed: list[str] = []
-    try:
-        extractor = staging / session.tools.extractor.name
-        shutil.copy2(session.tools.extractor, extractor)
-        for folder in tool_dirs:
-            shutil.copytree(folder, staging / folder.name)
-        for tool_file in tool_files:
-            shutil.copy2(tool_file, staging / tool_file.name)
+    with staged_extractor(session, tools) as extractor:
         for volume in failed:
             print(
                 f"first attempt failed, retrying {volume} with the installer "
-                f"tools {names}"
+                f"tools {tools}"
             )
             again: list[str] = []
             code = session.unpack(extractor, (volume,), again)
@@ -5908,8 +6009,6 @@ def retry_with_tools(
                 still_failed.append(volume)
             else:
                 print(f"{volume}: retry succeeded")
-    finally:
-        remove_tree(staging)
     return still_failed
 
 
@@ -6162,8 +6261,7 @@ class FilledTools:
 
     held: Path
     fills: tuple[ThreadFill, ...]
-    tool_dirs: tuple[Path, ...] = ()
-    tool_files: tuple[Path, ...] = ()
+    unpacked: VolumeTools = VolumeTools()
 
 
 def retry_with_filled_tools(
@@ -6197,9 +6295,9 @@ def retry_with_filled_tools(
         shutil.copytree(tools.held, folder)
         (dest / EXTRACTOR_TEMP).mkdir(parents=True)
         apply_thread_fills(folder, tools.fills)
-        for tool_dir in tools.tool_dirs:
+        for tool_dir in tools.unpacked.folders:
             shutil.copytree(tool_dir, folder / tool_dir.name, dirs_exist_ok=True)
-        for tool_file in tools.tool_files:
+        for tool_file in tools.unpacked.files:
             shutil.copy2(tool_file, folder / tool_file.name)
         for volume in failed:
             print(
@@ -6402,7 +6500,7 @@ def retry_failed_volumes(
     try:
         if tools.fills:
             return retry_with_filled_tools(session, failed, tools)
-        return retry_with_tools(session, failed, tools.tool_dirs, tools.tool_files)
+        return retry_with_tools(session, failed, tools.unpacked)
     except (UnfitError, OSError) as error:
         LOGGER.error("retry of %s failed: %s", ", ".join(failed), error)
         return list(failed)
@@ -6422,13 +6520,79 @@ class UnpackResult:
     retried: tuple[str, ...] = ()
 
 
+class VolumeRuns:
+    """The extractor runs of one unpack, and what was learnt from their output.
+
+    ``failed`` holds the volumes that did not unpack and ``filled`` the thread
+    counts that were written into arc.ini.
+    """
+
+    def __init__(self, session: ExtractSession, held: Path) -> None:
+        """Prepare to unpack; ``held`` receives a copy of the installer's tools."""
+        self._session = session
+        self._catcher = ArcIniCatcher(session.options.dest)
+        self._tools_catcher = PreparedToolsCatcher(session.options.dest, held)
+        self.failed: list[str] = []
+        self.filled: list[ThreadFill] = []
+
+    @property
+    def tools_kept(self) -> bool:
+        """Whether the installer's tools were copied for a retry."""
+        return self._tools_catcher.caught
+
+    def volume_tools(self) -> VolumeTools:
+        """Find the tools that arc.ini runs among the unpacked files."""
+        return find_volume_tools(self._session.options.dest, self._catcher.text)
+
+    def unpack_all(self) -> int:
+        """Unpack every volume, the installer's own tool volumes first.
+
+        Returns:
+            0, or the exit code of an extractor run that failed.
+        """
+        session, lead = self._session, self._session.lead
+        extractor = session.tools.extractor
+        with self._catcher:
+            if not lead:
+                return self._run(session, extractor)
+            print(f"unpacking {', '.join(lead)} first, as the installer does")
+            code = self._run(session, extractor, lead)
+            if code != 0 and not self.failed:
+                return code
+            rest = dataclasses.replace(session, exclude=(*session.exclude, *lead))
+            tools = self.volume_tools()
+            if not tools:
+                return self._run(rest, extractor) or code
+            with staged_extractor(session, tools) as staged:
+                return self._run(rest, staged) or code
+
+    def _run(
+        self, session: ExtractSession, extractor: Path, only: tuple[str, ...] = ()
+    ) -> int:
+        """Run the extractor once, filling in thread counts on the way."""
+        filler = ThreadFiller(
+            session.options.dest, session.thread_fills, session.progress.bar
+        )
+
+        def observer(line: str) -> None:
+            filler.on_line(line)
+            self._catcher.on_line(line)
+            if session.thread_fills:
+                self._tools_catcher.on_line(line)
+
+        code = session.unpack(extractor, only, self.failed, observer)
+        self.filled += [fill for fill in filler.filled if fill not in self.filled]
+        return code
+
+
 def unpack_volumes(session: ExtractSession) -> UnpackResult:
     """Unpack every volume, retrying those that failed for a known reason.
 
-    Thread counts that the install script fills into arc.ini are filled in
-    before the first volume starts. A volume is retried when there were such
-    counts, in case the extractor read arc.ini too early, or when another
-    volume unpacked a tool that arc.ini runs.
+    Volumes that the install script unpacks into its temp folder go first, so
+    that a tool in them is there for the others. Thread counts that the script
+    fills into arc.ini are filled in before the first volume starts. A volume
+    is retried when there were such counts, in case the extractor read arc.ini
+    too early, or when another volume unpacked a tool that arc.ini runs.
 
     Args:
         session: The extraction run.
@@ -6441,36 +6605,23 @@ def unpack_volumes(session: ExtractSession) -> UnpackResult:
         UnfitError: When a staging folder cannot be cleared.
     """
     dest = session.options.dest
-    failed: list[str] = []
     retried: tuple[str, ...] = ()
     held = STATE_DIR / "staging" / f"{os.getpid()}-installer-tools"
-    tools_catcher = PreparedToolsCatcher(dest, held)
-    filler = ThreadFiller(dest, session.thread_fills, session.progress.bar)
     if not remove_tree(held):
         raise UnfitError(f"cannot clear {held}")
+    runs = VolumeRuns(session, held)
     try:
-        with ArcIniCatcher(dest) as catcher:
-
-            def observer(line: str) -> None:
-                filler.on_line(line)
-                catcher.on_line(line)
-                if session.thread_fills:
-                    tools_catcher.on_line(line)
-
-            code = session.unpack(session.tools.extractor, (), failed, observer)
-        text = catcher.text or ""
-        tool_dirs = find_tool_dirs(dest, parse_arc_tool_dirs(text)) if text else []
-        tool_files = find_tool_files(dest, parse_arc_tool_files(text)) if text else []
+        code = runs.unpack_all()
+        failed = runs.failed
+        tools = runs.volume_tools()
         fills = (
-            [*filler.filled, *pending_fills(held, session.thread_fills)]
-            if tools_catcher.caught
+            [*runs.filled, *pending_fills(held, session.thread_fills)]
+            if runs.tools_kept
             else []
         )
-        if failed and (fills or tool_dirs or tool_files):
+        if failed and (fills or tools):
             still_failed = retry_failed_volumes(
-                session,
-                failed,
-                FilledTools(held, tuple(fills), tuple(tool_dirs), tuple(tool_files)),
+                session, failed, FilledTools(held, tuple(fills), tools)
             )
             retried = tuple(name for name in failed if name not in still_failed)
             failed = still_failed
@@ -6484,7 +6635,7 @@ def unpack_volumes(session: ExtractSession) -> UnpackResult:
     finally:
         remove_tree(held)
     if code == 0:
-        remove_tool_dirs(dest, tool_dirs, tool_files, session.keep)
+        remove_tool_dirs(dest, tools.folders, tools.files, session.keep)
     else:
         LOGGER.error("extraction failed (status %s)", code)
     return UnpackResult(code, tuple(failed), retried)
@@ -6698,6 +6849,7 @@ def run_extract(
             exclude,
             read_thread_fills(pack.setup),
             keep,
+            read_lead_volumes(pack.setup, usable),
         )
         unpacked = unpack_volumes(session)
     finished = finish_destination(
