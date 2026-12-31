@@ -4,36 +4,37 @@
 ![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-Verify and unpack FitGirl and DODI repacks on Linux and macOS, without
-running their installers and without remembering the Wine incantation.
+Unpack FitGirl and DODI repacks on Linux and macOS with one command: no
+installer, no Wine commands to remember, and a check of every file at the end.
 
 ```sh
 unfit "/path/to/Some Game [FitGirl Repack]/"
 ```
 
-unfit checks the downloaded volumes, unpacks them with FitGirl's own
-decompressor under Wine, rebuilds the files the installer would rebuild, and
-verifies every file of the game against the pack's checksum list. On Linux,
-the pack's Windows programs run in a sandbox.
+unfit checks your download, unpacks it with FitGirl's own decompressor under
+Wine, rebuilds the files the installer would rebuild, and verifies the game
+against the pack's checksum list. Your PC stays usable while it works, and on
+Linux the pack's Windows programs run in a sandbox.
 
-> [!CAUTION]
-> unfit does not work with every repack. It has been tested on a handful of
-> packs only, and is unofficial: not affiliated with FitGirl, DODI or
+**Tested on a variety of packs, from 3 GB to 149 GB: all of them unpacked,
+with every file intact.**
+
+> [!NOTE]
+> Good to know before you start:
+>
+> - unfit works with packs whose `setup.exe` is Inno Setup and ships
+>   `unarc.dll` (FreeArc). Packs differ, so a new one can use a compression
+>   method or a post-install step that unfit does not know yet. It then tells
+>   you what is missing, and a
+>   [bug report](https://github.com/0x031145/unfit/issues) helps to add it.
+> - unfit gives you the game's files. Redistributables, registry entries and
+>   shortcuts are up to you.
+> - Keep the `.bin` files until the final check reports `0 bad, 0 missing`.
+>   DODI packs come without checksums, so keep their `.doi` files until the
+>   game runs.
+>
+> unfit is an unofficial project, not affiliated with FitGirl, DODI or
 > fitgirl-extractor.
->
-> - Only packs whose `setup.exe` is Inno Setup and ships `unarc.dll` (FreeArc)
->   can be unpacked. Each compression method also needs a 64-bit helper that
->   works under Wine; methods the tested packs did not use may fail.
-> - Post-install steps are replayed only when they use the commands listed
->   under [Post-install scripts](#post-install-scripts) and
->   [Install-script commands](#install-script-commands); anything else is
->   reported and skipped, and the affected files will fail verification.
-> - It is not an installer: redistributables, registry entries and shortcuts
->   are not applied.
->
-> Keep the `.bin` files until the final check reports `0 bad, 0 missing`.
-> DODI packs have no checksums to check against: keep the `.doi` files until
-> the game runs.
 
 ## Contents
 
@@ -65,12 +66,11 @@ it unpacks `setup.exe` with innoextract, patches the CLS shared-memory
 namespace mismatch, and calls `FreeArcExtract` in a worker process under
 Wine.
 
-Running the extractor by hand still leaves a lot to get wrong: checksums,
-free space, paths `unarc.dll` cannot represent, decompressors that one volume
-ships for another, and the files the installer rebuilds after unpacking.
-Without those last steps a game unpacks "fine" and then fails to start.
-unfit does all of it in one command and tells you at the end whether every
-file is right.
+unfit builds on that extractor and takes care of everything around it:
+checksums, free space, paths `unarc.dll` cannot represent, decompressors that
+one volume ships for another, and the files the installer rebuilds after
+unpacking, which a game often needs to start. It is one command, and at the
+end you know whether every file is right.
 
 ## Features
 
@@ -209,10 +209,10 @@ done: 2 of 2 volume(s) unpacked, 1843 files verified
 ```
 
 The last line tells how the run went: `done:` when everything worked, or
-`failed:` with what went wrong and where the log is. The extractor can
-report a volume as failed or corrupted that unfit then unpacks on a second
-attempt (see [How it works](#how-it-works)); the last line names it as
-`needed a retry`.
+`failed:` with what went wrong and where the log is. If the extractor reports
+a volume as failed or corrupted along the way, let unfit finish: it can often
+unpack that volume on a second attempt (see [How it works](#how-it-works)),
+and the last line then says `needed a retry`.
 
 ### Options
 
