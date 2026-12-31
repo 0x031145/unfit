@@ -42,6 +42,7 @@ the pack's Windows programs run in a sandbox.
 - [Requirements](#requirements)
 - [Installation](#installation)
 - [Usage](#usage)
+- [Memory and priority](#memory-and-priority)
 - [Sandbox](#sandbox)
 - [How it works](#how-it-works)
 - [Troubleshooting](#troubleshooting)
@@ -90,6 +91,8 @@ file is right.
   step.
 - Verifies every file of the game against `_Redist/fitgirl.md5`, up to eight
   files at a time.
+- Keeps the whole run within 75% of the RAM, or [a limit you
+  choose](#memory-and-priority), at the lowest CPU and disk priority.
 - Runs the pack's Windows programs in a [bubblewrap sandbox](#sandbox) on
   Linux.
 
@@ -111,6 +114,9 @@ file is right.
   checks against a pinned SHA-256.
 - `bubblewrap` (`bwrap`) on Linux, for the [sandbox](#sandbox). Without it,
   unfit warns and runs the pack's programs unsandboxed.
+- A systemd user session on Linux, to hold the whole run to its
+  [memory limit](#memory-and-priority). Without it, only the decompressors
+  are limited.
 - `xdelta3`, only for packs whose post-install scripts apply xdelta patches.
 - `innoextract`, only for packs whose install script rebuilds or unpacks
   files after the volumes (see
@@ -173,6 +179,13 @@ files that came from it:
 unfit "Some Game [FitGirl Repack]" --allow-partial
 ```
 
+Use less memory, as a share of the RAM or as an amount:
+
+```sh
+unfit "Some Game [FitGirl Repack]" --max-memory 50%
+unfit "Some Game [FitGirl Repack]" --max-memory 8G
+```
+
 Finish a game after installing a tool unfit asked for (`innoextract`,
 `xdelta3`):
 
@@ -214,6 +227,7 @@ attempt (see [How it works](#how-it-works)); the last line names it as
 | `--finish` | work on an already unpacked folder: repair, replay post-install steps, verify. With `-d DIR`, the argument is the pack folder (its `setup.exe` is read for install-script commands) and `DIR` the unpacked folder |
 | `--overwrite` | allow a non-empty destination; what was already there is never cleaned up as installer leftovers |
 | `--allow-partial` | skip damaged or missing required volumes instead of aborting (missing optional volumes are always skipped) |
+| `--max-memory LIMIT` | most memory the whole run may use: a share of the RAM (`60%`) or an amount (`8G`); default `75%`, see [Memory and priority](#memory-and-priority) |
 | `--extractor PATH` | use another `fitgirl-extractor.exe` |
 | `--wine PATH` | use another Wine binary |
 | `--no-sandbox` | run without the bubblewrap sandbox, and without the warning where there is none |
@@ -250,6 +264,32 @@ attempt (see [How it works](#how-it-works)); the last line names it as
 | `1` | a volume or file failed verification, or unpacking failed |
 | `2` | environment or usage error, e.g. a missing tool |
 | `130` | interrupted |
+
+## Memory and priority
+
+Repacks are made to use the whole PC: their `CLS.ini` typically lets one
+decompressor take 75% of the RAM, and the other programs in the chain, such
+as xtool, come on top of that. unfit keeps the whole run within 75% of the
+RAM instead, or within what `--max-memory` says (`60%`, `8G`):
+
+- with a limit of 16 GiB or more, it lowers `MaxMemoryUsage` in `CLS.ini` to
+  at most a third of the limit, which leaves the rest to programs without such a
+  setting;
+- with a lower limit, it writes the values that the installer's own option
+  for PCs with little memory ("Limit installer to 4 GB of RAM usage") would
+  write into `CLS.ini` and `arc.ini`, read from `setup.exe`, and gives xtool
+  four threads. It keeps the program a pack names, where the installer's
+  option can name another xtool. That takes longer, but fits PCs with little
+  memory. A pack without that option gets the one-third rule;
+- it runs the sandbox in a systemd scope with that limit (`MemoryMax`).
+  When the programs need more anyway, the kernel ends one of them instead of
+  freezing the PC or closing other programs, and unfit says so.
+
+The run also gets the lowest CPU and disk priority, so other programs go
+first and you can keep using the PC. Files that are only cached do not count
+as used, although some monitors show them. Without a systemd user session,
+with `--no-sandbox` and on macOS, only those settings are limited, and the
+total can go over the limit.
 
 ## Sandbox
 
@@ -595,6 +635,14 @@ programs then no longer find executables in the current folder, and
 `unarc.dll` starts its decompressors (`cls-srep_x64.exe`, ...) that way.
 unfit removes it from the environment it gives Wine; unset it yourself when
 running `fitgirl-extractor.exe` or other FreeArc tools under Wine by hand.
+
+**`a program was stopped because the run reached its memory limit`.** The
+pack needs more memory than the run may use, so one of its programs was
+ended and its volume failed. Allow more with `--max-memory`, for example
+`--max-memory 90%`, and close other programs first. On a PC with 16 GB of
+RAM or less, also make sure there is swap space: FitGirl advises 8 GB of it
+with 4 GB of RAM, and 16 GB with 8 or 16 GB of RAM. See
+[Memory and priority](#memory-and-priority).
 
 **The final check reports bad or missing files.** The log of the run (see
 [Files](#files)) has the extractor's full output. Files from optional

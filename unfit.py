@@ -168,6 +168,7 @@ class RunOptions:
     verbose: bool = False
     echo: bool = True
     overwrite: bool = False
+    max_memory: int | None = None
 
 
 class BadFile(NamedTuple):
@@ -5859,6 +5860,333 @@ def remove_tool_dirs(
         print(f"removed installer tools {', '.join(removed)} from the game folder")
 
 
+# --- memory --------------------------------------------------------------------
+#
+# The decompressors behind CLS.ini take as many threads as fit into
+# ``MaxMemoryUsage``, which packs set to 75% of the RAM, for each of them. The
+# other programs in the chain (xtool, srep) come on top. The installer has an
+# option for PCs with little memory ("Limit installer to 4 GB of RAM usage"),
+# which writes lower values into CLS.ini and arc.ini:
+#
+#     '{tmp}\\CLS.ini' '1024m' 'MaxMemoryUsage' 'magic2'
+#     '{tmp}\\arc.ini' 'xtool.exe decode -t4 ...' 'unpackcmd' 'External ...:xt3dd'
+#
+# Under LOW_MEMORY unfit writes the same values. Above it, only the
+# decompressors are limited, to a share that leaves room for the others. Where
+# systemd is available a cgroup holds everything together to the whole limit.
+
+DEFAULT_MAX_MEMORY = "75%"
+LOWEST_PRIORITY = 19
+MINIMUM_MAX_MEMORY = 1024**3
+MEMORY_AMOUNT = re.compile(r"(\d+(?:\.\d+)?)\s*(?:(%)|([KMGT])(?:i?B)?)", re.IGNORECASE)
+MEMORY_UNITS = {"K": 1024, "M": 1024**2, "G": 1024**3, "T": 1024**4}
+LOW_MEMORY = 16 * 1024**3
+DECOMPRESSOR_SHARE = 1 / 3
+CLS_INI = "CLS.ini"
+ARC_INI = "arc.ini"
+INSTALLER_INI = re.compile(r"^\{tmp\}\\((?:CLS|arc)\.ini)$", re.IGNORECASE)
+LOW_MEMORY_KEYS = frozenset({"memory", "maxmemoryusage", "unpackcmd"})
+# The installer's option misses some xtool lines that use every CPU thread.
+XTOOL_THREADS = re.compile(
+    rb"^(unpackcmd[ \t]*=[ \t]*\S*xtool\.exe[ \t]+decode[ \t]+-t)100p(?=\s)",
+    re.MULTILINE | re.IGNORECASE,
+)
+LOW_MEMORY_THREADS = b"4"
+CLS_MEMORY = re.compile(
+    rb"^(MaxMemoryUsage[ \t]*=[ \t]*)(\d+)(%|[kmg])(?:-(\d+)m)?",
+    re.MULTILINE | re.IGNORECASE,
+)
+
+
+def total_memory() -> int | None:
+    """Return the size of the RAM in bytes, or None when the system hides it."""
+    try:
+        pages, page_size = os.sysconf("SC_PHYS_PAGES"), os.sysconf("SC_PAGE_SIZE")
+    except (AttributeError, OSError, ValueError):
+        return None
+    return pages * page_size if pages > 0 and page_size > 0 else None
+
+
+def parse_max_memory(value: str) -> int:
+    """Read a ``--max-memory`` value.
+
+    Args:
+        value: A share of the RAM such as ``75%``, or an amount such as ``8G``.
+
+    Returns:
+        The limit in bytes.
+
+    Raises:
+        argparse.ArgumentTypeError: When the value is neither, is over 100%, or
+            comes to less than 1 GiB.
+    """
+    match = MEMORY_AMOUNT.fullmatch(value.strip())
+    if match is None:
+        raise argparse.ArgumentTypeError(
+            f"{value!r} is neither a percentage like 75% nor an amount like 8G"
+        )
+    number = float(match[1])
+    if match[2]:
+        memory = total_memory()
+        if number > 100:
+            raise argparse.ArgumentTypeError(f"{value} is more than all memory")
+        if memory is None:
+            raise argparse.ArgumentTypeError(
+                "cannot tell how much memory there is; give an amount like 8G"
+            )
+        limit = int(memory * number / 100)
+    else:
+        limit = int(number * MEMORY_UNITS[match[3].upper()])
+    if limit < MINIMUM_MAX_MEMORY:
+        raise argparse.ArgumentTypeError(f"{value} is less than 1 GiB")
+    return limit
+
+
+def default_max_memory() -> int | None:
+    """Return the limit without ``--max-memory``.
+
+    Returns:
+        Three quarters of the RAM in bytes, or None when its size is unknown or
+        so small that the limit would be under 1 GiB.
+    """
+    try:
+        return parse_max_memory(DEFAULT_MAX_MEMORY)
+    except argparse.ArgumentTypeError:
+        return None
+
+
+def cls_memory(match: re.Match[bytes]) -> int | None:
+    """Read a ``MaxMemoryUsage`` such as ``75%-10m`` or ``512m``.
+
+    Args:
+        match: A match of ``CLS_MEMORY``.
+
+    Returns:
+        The bytes it stands for, or None when the size of the RAM is unknown.
+    """
+    number, unit = int(match[2]), match[3].decode().upper()
+    if unit == "%":
+        memory = total_memory()
+        if memory is None:
+            return None
+        amount = memory * number // 100
+    else:
+        amount = number * MEMORY_UNITS[unit]
+    return amount - int(match[4] or 0) * MEMORY_UNITS["M"]
+
+
+def limit_decompressors(data: bytes, share: int) -> bytes:
+    """Lower what the decompressors behind CLS.ini may use.
+
+    A pack that already sets less keeps its own setting.
+
+    Args:
+        data: Content of ``CLS.ini``.
+        share: The most one decompressor may use in bytes.
+
+    Returns:
+        The new content.
+    """
+
+    def lower(match: re.Match[bytes]) -> bytes:
+        current = cls_memory(match)
+        if current is not None and current <= share:
+            return match[0]
+        return match[1] + f"{share // MEMORY_UNITS['M']}m".encode()
+
+    return CLS_MEMORY.sub(lower, data)
+
+
+@dataclasses.dataclass(frozen=True)
+class IniSetting:
+    """A value the install script writes into one of the extractor's .ini files."""
+
+    file: str
+    section: str
+    key: str
+    value: str
+
+
+def parse_low_memory_settings(literals: Sequence[str]) -> list[IniSetting]:
+    r"""Find what the installer's option for little memory writes.
+
+    Args:
+        literals: String literals from :func:`installer_literals`.
+
+    Returns:
+        The settings in program order; empty when the installer has no such
+        option.
+    """
+    settings: list[IniSetting] = []
+    for index in range(len(literals) - 3):
+        file = INSTALLER_INI.match(literals[index])
+        if file is None:
+            continue
+        value, key, section = literals[index + 1 : index + 4]
+        if key.lower() in LOW_MEMORY_KEYS and "{" not in value:
+            settings.append(IniSetting(file[1], section, key, value))
+    return settings
+
+
+def read_low_memory_settings(setup: Path) -> tuple[IniSetting, ...]:
+    """Read the settings of the installer's option for little memory.
+
+    Args:
+        setup: The pack's installer.
+
+    Returns:
+        The settings; none when the setup header cannot be read (logged).
+    """
+    try:
+        stat = setup.stat()
+        literals = setup_literals(setup, stat.st_mtime_ns, stat.st_size)
+    except (UnfitError, OSError) as error:
+        LOGGER.debug("install script not read for memory settings: %s", error)
+        return ()
+    return tuple(parse_low_memory_settings(literals))
+
+
+def lower_command(command: str, lower: str) -> str:
+    r"""Take over the options of a command for little memory, not its program.
+
+    The installer's option writes ``xtool.exe ...`` also where the pack runs
+    its own ``tools\\xtool.exe``, which can be another version.
+
+    Args:
+        command: The command in ``arc.ini``.
+        lower: The one the installer's option writes.
+
+    Returns:
+        ``lower`` with the program of ``command``; ``command`` itself when
+        the two run different programs.
+    """
+    program, _, _ = command.partition(" ")
+    replacement, _, options = lower.partition(" ")
+    if (
+        PureWindowsPath(program).name.lower()
+        != PureWindowsPath(replacement).name.lower()
+    ):
+        return command
+    return f"{program} {options}"
+
+
+def set_ini_value(data: bytes, setting: IniSetting) -> bytes:
+    """Write one value the way Windows does, keeping everything else.
+
+    Args:
+        data: Content of the .ini file.
+        setting: What to write. A section that is not there is left out, and
+            so is a command that is not there; see :func:`lower_command`.
+
+    Returns:
+        The new content.
+    """
+    lines = data.splitlines(keepends=True)
+    header = f"[{setting.section}]".lower().encode()
+    key = setting.key.lower().encode()
+    is_command = setting.key.lower() == "unpackcmd"
+    start = next(
+        (index for index, line in enumerate(lines) if line.strip().lower() == header),
+        None,
+    )
+    if start is None:
+        return data
+    ending = b"\r\n" if lines[start].endswith(b"\r\n") else b"\n"
+    for index in range(start + 1, len(lines)):
+        name, _, current = lines[index].partition(b"=")
+        if name.lstrip().startswith(b"["):
+            break
+        if name.strip().lower() == key:
+            value = setting.value
+            if is_command:
+                command = current.strip().decode("utf-8", "surrogateescape")
+                value = lower_command(command, value)
+            written = f"{setting.key}={value}".encode("utf-8", "surrogateescape")
+            lines[index] = written + ending
+            return b"".join(lines)
+    if not is_command:
+        lines[start] = lines[start].rstrip(b"\r\n") + ending
+        lines.insert(start + 1, f"{setting.key}={setting.value}".encode() + ending)
+    return b"".join(lines)
+
+
+def uses_low_memory(max_memory: int, settings: Sequence[IniSetting]) -> bool:
+    """Tell whether a run uses the installer's settings for little memory.
+
+    Args:
+        max_memory: The limit for the whole run in bytes.
+        settings: From :func:`read_low_memory_settings`.
+
+    Returns:
+        True for a low limit in a pack that has such settings.
+    """
+    return bool(settings) and max_memory < LOW_MEMORY
+
+
+def limit_tools(
+    tools: Path, max_memory: int, settings: Sequence[IniSetting] = ()
+) -> None:
+    """Make the installer's tools fit into the memory limit.
+
+    Args:
+        tools: The extractor's prepared tools folder.
+        max_memory: The limit for the whole run in bytes.
+        settings: From :func:`read_low_memory_settings`.
+
+    Raises:
+        UnfitError: When a setting names a file outside the tools folder.
+        OSError: When a file cannot be read or replaced.
+    """
+    low = uses_low_memory(max_memory, settings)
+    for name in (CLS_INI, ARC_INI):
+        path = resolve_case_insensitive(tools, name)
+        if not path.is_file():
+            continue
+        data = limited = path.read_bytes()
+        if low:
+            for setting in settings:
+                if setting.file.lower() == name.lower():
+                    limited = set_ini_value(limited, setting)
+            if name == ARC_INI:
+                limited = XTOOL_THREADS.sub(rb"\g<1>" + LOW_MEMORY_THREADS, limited)
+        if name == CLS_INI:
+            share = int(max_memory * DECOMPRESSOR_SHARE)
+            limited = limit_decompressors(limited, share)
+        if limited != data:
+            replace_file(path, limited)
+
+
+class MemoryLimiter:
+    """Limit the memory of the programs in the running extractor's tools folder."""
+
+    def __init__(
+        self,
+        dest: Path,
+        max_memory: int | None,
+        settings: Sequence[IniSetting] = (),
+    ) -> None:
+        """Prepare to limit a run into ``dest``; None leaves everything alone."""
+        self._tools = dest / EXTRACTOR_TOOLS
+        self._max_memory = max_memory
+        self._settings = settings
+        self._moment = SetupMoment()
+
+    def on_line(self, line: str) -> None:
+        """Write the limit once the extractor has written its .ini files.
+
+        Args:
+            line: One line of extractor output.
+        """
+        if self._max_memory is None or not self._moment.reached(line):
+            return
+        try:
+            limit_tools(self._tools, self._max_memory, self._settings)
+        except (UnfitError, OSError) as error:
+            LOGGER.warning(
+                "cannot limit the memory of the installer's tools: %s", error
+            )
+
+
 @dataclasses.dataclass(frozen=True)
 class ExtractSession:
     """Everything one extraction run needs once the unpacked size is known.
@@ -5866,7 +6194,8 @@ class ExtractSession:
     ``source`` is the folder handed to the extractor (see
     :func:`extractor_source`); ``keep`` names the entries that were in the
     destination before unpacking, which cleanup never removes; ``lead`` names
-    the volumes that go first, see :func:`read_lead_volumes`.
+    the volumes that go first, see :func:`read_lead_volumes`, and ``low_memory``
+    holds the installer's settings for little memory.
     """
 
     source: Path
@@ -5877,6 +6206,7 @@ class ExtractSession:
     thread_fills: tuple[ThreadFill, ...] = ()
     keep: frozenset[str] = frozenset()
     lead: tuple[str, ...] = ()
+    low_memory: tuple[IniSetting, ...] = ()
 
     def unpack(
         self,
@@ -5897,7 +6227,12 @@ class ExtractSession:
             The extractor's exit code.
         """
 
+        limiter = MemoryLimiter(
+            self.options.dest, self.options.max_memory, self.low_memory
+        )
+
         def on_line(line: str) -> None:
+            limiter.on_line(line)
             collect_failed_volume(line, failed)
             if observer is not None:
                 observer(line)
@@ -6129,11 +6464,23 @@ def pending_fills(tools: Path, fills: Sequence[ThreadFill]) -> list[ThreadFill]:
     return pending
 
 
+def replace_file(path: Path, data: bytes) -> None:
+    """Replace a file in one step.
+
+    A program that opens it meanwhile reads either the old or the new content,
+    never a part.
+
+    Args:
+        path: The file.
+        data: Its new content.
+    """
+    partial = path.with_name(f"{path.name}.unfit")
+    partial.write_bytes(data)
+    partial.replace(path)
+
+
 def apply_thread_fills(tools: Path, fills: Sequence[ThreadFill]) -> None:
     """Write the thread counts into the files, as ``fnr.exe`` does.
-
-    Each file is replaced in one step, so a program that opens it meanwhile
-    reads either the old or the new content, never a part.
 
     Args:
         tools: The tools folder to change.
@@ -6142,9 +6489,7 @@ def apply_thread_fills(tools: Path, fills: Sequence[ThreadFill]) -> None:
     for fill in fills:
         path = resolve_case_insensitive(tools, fill.file)
         data = path.read_bytes().replace(fill.token.encode(), fill.value.encode())
-        partial = path.with_name(f"{path.name}.unfit")
-        partial.write_bytes(data)
-        partial.replace(path)
+        replace_file(path, data)
 
 
 def describe_fills(fills: Sequence[ThreadFill]) -> str:
@@ -6172,6 +6517,32 @@ def starts_volume(line: str) -> bool:
     return EXTRACTOR_VOLUME_START.match(line.strip()) is not None
 
 
+class SetupMoment:
+    """Spot the moment the extractor is done writing its .ini files."""
+
+    def __init__(self) -> None:
+        """Wait for the installer files to be unpacked."""
+        self._started = False
+        self._passed = False
+
+    def reached(self, line: str) -> bool:
+        """Tell whether this line is the first one after the files were written.
+
+        Args:
+            line: One line of extractor output.
+
+        Returns:
+            True once per extractor run.
+        """
+        if self._passed or not line.startswith(EXTRACTOR_LOG_PREFIX):
+            return False
+        if line.startswith(EXTRACTOR_SETUP_START):
+            self._started = True
+            return False
+        self._passed = self._started
+        return self._passed
+
+
 class ThreadFiller:
     """Fill thread counts into the running extractor's tools folder.
 
@@ -6185,8 +6556,7 @@ class ThreadFiller:
         self._tools = dest / EXTRACTOR_TOOLS
         self._fills = fills
         self._bar = bar
-        self._setup_started = False
-        self._tried = False
+        self._moment = SetupMoment()
         self.filled: tuple[ThreadFill, ...] = ()
 
     def on_line(self, line: str) -> None:
@@ -6195,14 +6565,8 @@ class ThreadFiller:
         Args:
             line: One line of extractor output.
         """
-        if self._tried or not self._fills:
+        if not self._fills or not self._moment.reached(line):
             return
-        if line.startswith(EXTRACTOR_SETUP_START):
-            self._setup_started = True
-            return
-        if not self._setup_started or not line.startswith(EXTRACTOR_LOG_PREFIX):
-            return
-        self._tried = True
         try:
             pending = pending_fills(self._tools, self._fills)
             apply_thread_fills(self._tools, pending)
@@ -6854,6 +7218,13 @@ def run_extract(
             f"unpacking {len(usable)} volume(s), {total / 1024**3:.2f} GiB "
             f"into {options.dest}"
         )
+        low_memory = read_low_memory_settings(pack.setup)
+        if options.max_memory is not None:
+            low = uses_low_memory(options.max_memory, low_memory)
+            print(
+                f"memory limit: {options.max_memory / 1024**3:.1f} GiB"
+                + (", with the installer's low-memory settings" if low else "")
+            )
         session = ExtractSession(
             source,
             tools,
@@ -6863,6 +7234,7 @@ def run_extract(
             read_thread_fills(pack.setup),
             keep,
             read_lead_volumes(pack.setup, usable),
+            low_memory,
         )
         unpacked = unpack_volumes(session)
     finished = finish_destination(
@@ -6936,6 +7308,8 @@ SANDBOX_VARIABLE_PREFIXES = ("LC_", "WINE", "UNFIT_")
 SANDBOX_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 SANDBOX_PROBE_TIMEOUT = 30
 WINESERVER_TIMEOUT = 60
+CGROUP_ROOT = Path("/sys/fs/cgroup")
+MEMORY_WATCH_INTERVAL = 1.0
 
 
 @dataclasses.dataclass(frozen=True)
@@ -7057,6 +7431,8 @@ def inner_arguments(args: argparse.Namespace, paths: SandboxPaths) -> list[str]:
     if args.dest is not None or not (args.finish or args.list):
         arguments += ["--dest", str(paths.dest)]
     arguments += ["--wine", str(paths.wine), "--extractor", str(paths.extractor)]
+    if args.max_memory is not None:
+        arguments += ["--max-memory", f"{args.max_memory // MEMORY_UNITS['K']}K"]
     for name, value in vars(args).items():
         if value is True:
             arguments.append("--" + name.replace("_", "-"))
@@ -7242,7 +7618,97 @@ def plan_sandbox(bwrap: Path, args: argparse.Namespace) -> SandboxJob:
     return SandboxJob(tuple(command), staging, created)
 
 
-def run_in_sandbox(command: Sequence[str]) -> int:
+def scope_command(max_memory: int | None) -> list[str]:
+    """Build the systemd-run call that holds a run to its memory limit.
+
+    The run also gets the lowest CPU and disk weight, so other programs go
+    first. When it needs more memory than it may use, the kernel ends one of
+    its programs and leaves the rest of the system alone.
+
+    Args:
+        max_memory: The limit in bytes, or None for no limit.
+
+    Returns:
+        The command up to the program to run; empty when systemd cannot do
+        this here, for example without a user session.
+    """
+    found = shutil.which("systemd-run")
+    if found is None:
+        return []
+    command = [found, "--user", "--scope", "--quiet", "--collect"]
+    properties = ["CPUWeight=idle", "IOWeight=1", "OOMPolicy=continue"]
+    if max_memory is not None:
+        properties.append(f"MemoryMax={max_memory}")
+    for setting in properties:
+        command += ["-p", setting]
+    command.append("--")
+    try:
+        probe = subprocess.run(
+            [*command, "true"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=SANDBOX_PROBE_TIMEOUT,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        LOGGER.debug("systemd-run does not start: %s", error)
+        return []
+    return command if probe.returncode == 0 else []
+
+
+class MemoryWatch:
+    """Notice when the kernel ends a program of the run for its memory limit."""
+
+    def __init__(self, pid: int) -> None:
+        """Watch the cgroup that process ``pid`` is in."""
+        self._events = cgroup_folder(pid) / "memory.events"
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._poll, daemon=True)
+        self.exceeded = False
+
+    def __enter__(self) -> MemoryWatch:
+        """Start watching."""
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        """Stop watching."""
+        self._stop.set()
+        self._thread.join()
+
+    def _poll(self) -> None:
+        while not self.exceeded:
+            try:
+                events = self._events.read_text(encoding="ascii")
+            except OSError:
+                return
+            self.exceeded = (
+                re.search(r"^oom_kill [1-9]", events, re.MULTILINE) is not None
+            )
+            if self._stop.wait(MEMORY_WATCH_INTERVAL):
+                return
+
+
+def cgroup_folder(pid: int) -> Path:
+    """Return the cgroup (v2) folder of a process.
+
+    Args:
+        pid: The process.
+
+    Returns:
+        Its folder; one that does not exist when the process is gone or the
+        system has no cgroup v2.
+    """
+    missing = CGROUP_ROOT / "missing"
+    try:
+        lines = Path(f"/proc/{pid}/cgroup").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return missing
+    group = next((line[3:] for line in lines if line.startswith("0::")), None)
+    return CGROUP_ROOT / group.lstrip("/") if group is not None else missing
+
+
+def run_in_sandbox(command: Sequence[str], scope: Sequence[str] = ()) -> int:
     """Run unfit inside bubblewrap and pass interrupts on to it.
 
     bwrap itself ignores Ctrl+C, closing the terminal and SIGTERM, which
@@ -7251,6 +7717,7 @@ def run_in_sandbox(command: Sequence[str]) -> int:
 
     Args:
         command: The bwrap command, see :func:`plan_sandbox`.
+        scope: What to start it with, see :func:`scope_command`.
 
     Returns:
         The run's exit code; 128 plus the signal number when it was killed.
@@ -7274,7 +7741,7 @@ def run_in_sandbox(command: Sequence[str]) -> int:
         for number in SANDBOX_SIGNALS:
             signal.signal(number, signal.SIG_IGN)
         with subprocess.Popen(
-            [command[0], "--info-fd", str(write_end), *command[1:]],
+            [*scope, command[0], "--info-fd", str(write_end), *command[1:]],
             pass_fds=(write_end,),
         ) as process:
             os.close(write_end)
@@ -7292,7 +7759,16 @@ def run_in_sandbox(command: Sequence[str]) -> int:
                 )
             for missed in pending[-1:]:
                 forward(missed, None)
-            code = process.wait()
+            if scope:
+                with MemoryWatch(child[0]) as watch:
+                    code = process.wait()
+                if watch.exceeded:
+                    LOGGER.error(
+                        "a program was stopped because the run reached its memory "
+                        "limit; close other programs and allow more with --max-memory"
+                    )
+            else:
+                code = process.wait()
     finally:
         for number, handler in previous.items():
             signal.signal(number, handler)
@@ -7325,7 +7801,8 @@ def run_sandboxed(args: argparse.Namespace) -> int | None:
         return None
     job = plan_sandbox(bwrap, args)
     try:
-        return run_in_sandbox(job.command)
+        max_memory = args.max_memory or default_max_memory()
+        return run_in_sandbox(job.command, scope_command(max_memory))
     finally:
         remove_tree(job.staging)
         if job.created is not None:
@@ -7432,6 +7909,15 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
             "missing optional volumes are already ignored"
         ),
     )
+    parser.add_argument(
+        "--max-memory",
+        type=parse_max_memory,
+        metavar="LIMIT",
+        help=(
+            "most memory the whole run may use, as a share of the RAM (60%%) or "
+            f"an amount (8G); default {DEFAULT_MAX_MEMORY}%"
+        ),
+    )
     parser.add_argument("--extractor", type=Path, help="path to fitgirl-extractor.exe")
     parser.add_argument("--wine", type=Path, help="path to a wine binary")
     parser.add_argument(
@@ -7531,6 +8017,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             verbose=args.verbose,
             echo=not args.quiet,
             overwrite=args.overwrite,
+            max_memory=args.max_memory or default_max_memory(),
         )
         if args.dry_run:
             check_separate(pack.pack_dir, dest)
@@ -7603,4 +8090,5 @@ if __name__ == "__main__":
     if os.environ.get(SANDBOX_MARKER) and os.getpid() == 1:
         reap_as_init()
     interrupt_on_termination()
+    os.nice(LOWEST_PRIORITY)
     raise SystemExit(main())
