@@ -570,7 +570,7 @@ def test_failed_volume_is_retried_with_the_thread_count_filled_in(
     output = capsys.readouterr().out
 
     assert code == 0, output
-    assert "retrying fg-01.bin with fgrplc in arc.ini filled in" in output
+    assert "first attempt failed, retrying fg-01.bin\n" in output
     assert "==> fg-01.bin: 1 files" in output
     assert (dest / "game.pak").read_bytes() == b"game data"
     assert not (dest / unfit.EXTRACTOR_WORK_DIR).exists()

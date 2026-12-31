@@ -99,6 +99,24 @@ def test_hash_file_matches_hashlib(tmp_path: Path) -> None:
     assert unfit.hash_file(target) == hashlib.md5(payload).hexdigest()
 
 
+def test_manifest_names_can_be_utf_8_or_windows_1252(tmp_path: Path) -> None:
+    folder = tmp_path / "Music"
+    name, other = "15 The King\u2019s Road.mp3", "16 \u00c9t\u00e9.mp3"
+    make_file(folder / name, b"road")
+    make_file(folder / other, b"summer")
+    manifest = tmp_path / "fitgirl.md5"
+    lines = [
+        f"{hashlib.md5(b'road').hexdigest()} *..\\Music\\{name}\r\n".encode("cp1252"),
+        f"{hashlib.md5(b'summer').hexdigest()} *..\\Music\\{other}\r\n".encode(),
+    ]
+    manifest.write_bytes(b"".join(lines))
+
+    entries = unfit.read_md5_manifest(manifest)
+
+    assert sorted(entries) == [f"Music/{name}", f"Music/{other}"]
+    assert all((tmp_path / path).is_file() for path in entries)
+
+
 def test_verify_against_manifest_classifies_files(tmp_path: Path) -> None:
     make_file(tmp_path / "good.bin", b"good")
     make_file(tmp_path / "bad.bin", b"bad")

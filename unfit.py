@@ -301,8 +301,28 @@ def parse_md5_manifest(text: str) -> dict[str, str]:
     return entries
 
 
+def decode_pack_text(data: bytes) -> str:
+    """Decode text from a pack the way its author most likely wrote it.
+
+    Args:
+        data: The bytes.
+
+    Returns:
+        The text, read as UTF-8 (with or without a byte order mark) when the
+        bytes are valid UTF-8 and as Windows-1252 otherwise. Bytes that
+        Windows-1252 does not define become U+FFFD.
+    """
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return data.decode("cp1252", errors="replace")
+
+
 def read_md5_manifest(path: Path) -> dict[str, str]:
-    """Read and parse a manifest file, tolerating non-UTF-8 bytes.
+    """Read and parse a manifest file.
+
+    Each line is decoded on its own, see :func:`decode_pack_text`: installers
+    append lists of optional parts, which can be written differently.
 
     Args:
         path: The ``*.md5`` file.
@@ -310,7 +330,8 @@ def read_md5_manifest(path: Path) -> dict[str, str]:
     Returns:
         Mapping of relative paths to MD5 digests, see :func:`parse_md5_manifest`.
     """
-    return parse_md5_manifest(path.read_text(encoding="utf-8", errors="replace"))
+    lines = path.read_bytes().splitlines()
+    return parse_md5_manifest("\n".join(map(decode_pack_text, lines)))
 
 
 def derive_dest_name(pack_dir: Path) -> str:
@@ -2022,11 +2043,10 @@ def check_script_path(argument: str) -> None:
 
 
 def read_script_lines(path: Path) -> list[str]:
-    """Read a batch file or command list the way its author most likely wrote it.
+    """Read a batch file or command list, see :func:`decode_pack_text`.
 
-    UTF-8 (with or without a byte order mark) is used when the bytes are valid
-    UTF-8, otherwise Windows-1252. Bytes Windows-1252 cannot express become
-    U+FFFD, which :func:`check_script_path` refuses in a file name.
+    U+FFFD, which stands for undecodable bytes, is refused in a file name by
+    :func:`check_script_path`.
 
     Args:
         path: The script.
@@ -2034,12 +2054,7 @@ def read_script_lines(path: Path) -> list[str]:
     Returns:
         Its lines without line endings.
     """
-    data = path.read_bytes()
-    try:
-        text = data.decode("utf-8-sig")
-    except UnicodeDecodeError:
-        text = data.decode("cp1252", errors="replace")
-    return text.splitlines()
+    return decode_pack_text(path.read_bytes()).splitlines()
 
 
 def parse_step(text: str, origin: str) -> Step:
@@ -6289,7 +6304,8 @@ def retry_with_filled_tools(
     folder = dest / EXTRACTOR_TOOLS
     if not remove_tree(work):
         raise UnfitError(f"cannot clear {work} for the retry")
-    filled = describe_fills(tools.fills)
+    pending = pending_fills(tools.held, tools.fills)
+    filled = f" with {describe_fills(pending)} filled in" if pending else ""
     still_failed: list[str] = []
     try:
         shutil.copytree(tools.held, folder)
@@ -6300,10 +6316,7 @@ def retry_with_filled_tools(
         for tool_file in tools.unpacked.files:
             shutil.copy2(tool_file, folder / tool_file.name)
         for volume in failed:
-            print(
-                f"first attempt failed, retrying {volume} with {filled} filled in, "
-                "as the installer does"
-            )
+            print(f"first attempt failed, retrying {volume}{filled}")
             if run_worker(session, volume, folder):
                 print(f"{volume}: retry succeeded")
             else:
