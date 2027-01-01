@@ -273,7 +273,7 @@ and the last line then says `needed a retry`.
 | --- | --- | --- |
 | extractor and Wine prefix (`wineprefix/`) | `~/.local/share/unfit/` | `~/Library/Application Support/unfit/` |
 | [settings file](#settings-file) (`settings.ini`), if you make one | `~/.config/unfit/` | `~/Library/Application Support/unfit/` |
-| one log per run (`logs/`) and staging folders (`staging/`) | `~/.local/state/unfit/` | `~/Library/Logs/unfit/` |
+| one log per run, and one for its [after-unpack commands](#after-unpack-commands) (`logs/`), and staging folders (`staging/`) | `~/.local/state/unfit/` | `~/Library/Logs/unfit/` |
 
 ### Exit codes
 
@@ -376,6 +376,9 @@ after-unpack =
   pack's files: call your own scripts by their full path.
 - `$UNFIT_DEST` is the game folder and `$UNFIT_PACK` the pack folder (not set
   with `--finish DIR` alone). Put them in double quotes.
+- What they print is shown, and kept in a log of its own, named in unfit's last
+  line (see [Files](#files)). Since it goes through that file, some programs
+  leave out colours and progress bars.
 - The first command that fails stops the ones after it, and unfit exits with
   code `3`. Add `|| true` to a command that may fail.
 - A command cannot continue on the next line with `\`; put a long one in a

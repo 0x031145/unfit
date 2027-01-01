@@ -85,7 +85,11 @@ def test_commands_of_the_settings_file_run_in_order_in_the_game_folder(
     assert code == 0
     assert (sandbox / "game/seen").read_text() == "payload.bin\n"
     assert "100%\npayload.bin\n" in output
-    assert output.endswith("done: 2 after-unpack command(s) succeeded\n")
+    (log,) = (sandbox / "state/logs").glob("*-Example Game-after-unpack.log")
+    assert output.endswith(f"done: 2 after-unpack command(s) succeeded (log: {log})\n")
+    assert log.read_text() == (
+        "$ ls payload.bin > seen\n$ echo 100% && cat seen\n100%\npayload.bin\n"
+    )
 
 
 def test_commands_get_the_folders_as_variables(
@@ -109,6 +113,60 @@ def test_a_failing_command_stops_the_rest_and_has_its_own_exit_code(
     assert not (sandbox / "game/second").exists()
 
 
+def test_errors_of_a_failed_command_are_in_its_log(
+    sandbox: Path, run: Callable[..., int], capfd: pytest.CaptureFixture[str]
+) -> None:
+    code = run("--after-unpack", "echo found a virus >&2; exit 1")
+    captured = capfd.readouterr()
+
+    (log,) = (sandbox / "state/logs").glob("*-after-unpack.log")
+    assert code == unfit.AFTER_UNPACK_FAILED
+    assert log.read_text().endswith("found a virus\n")
+    assert captured.out.endswith("found a virus\n")
+    assert f"(log: {log})" in captured.err
+
+
+def test_a_program_left_running_is_not_waited_for(
+    sandbox: Path, run: Callable[..., int]
+) -> None:
+    release = sandbox / "release"
+    wait = f"while [ ! -e '{release}' ]; do sleep 0.05; done; echo late; touch ended"
+
+    code = run("--after-unpack", f"({wait}) &")
+    (log,) = (sandbox / "state/logs").glob("*-after-unpack.log")
+    before = log.read_text()
+    release.touch()
+    deadline = time.monotonic() + 30
+    while not (sandbox / "game/ended").exists():
+        assert time.monotonic() < deadline, "the program was ended with unfit"
+        time.sleep(0.05)
+
+    assert code == 0
+    assert "late\n" not in before.splitlines(keepends=True)
+    assert log.read_text().endswith("late\n")
+
+
+@pytest.mark.parametrize("planted", ["folder", "file"])
+def test_a_link_planted_for_the_log_is_not_followed(
+    sandbox: Path, monkeypatch: pytest.MonkeyPatch, planted: str
+) -> None:
+    victim = sandbox / "victim"
+    monkeypatch.setattr(time, "strftime", lambda _format: "stamp")
+    logs = sandbox / "state/logs"
+    if planted == "folder":
+        victim.mkdir()
+        logs.parent.mkdir()
+        logs.symlink_to(victim)
+    else:
+        logs.mkdir(parents=True)
+        (logs / "stamp-Example Game-after-unpack.log").symlink_to(victim)
+
+    with pytest.raises((unfit.UnfitError, FileExistsError)):
+        unfit.create_after_unpack_log(Path("/packs/Example Game"))
+
+    assert not victim.exists() or not list(victim.iterdir())
+
+
 def test_a_game_folder_that_a_command_moved_away_is_reported(
     sandbox: Path, run: Callable[..., int], capfd: pytest.CaptureFixture[str]
 ) -> None:
@@ -117,7 +175,7 @@ def test_a_game_folder_that_a_command_moved_away_is_reported(
     code = run("--after-unpack", move, "--after-unpack", "true")
 
     assert code == unfit.AFTER_UNPACK_FAILED
-    assert "cannot start after-unpack command" in capfd.readouterr().err
+    assert "cannot run after-unpack command" in capfd.readouterr().err
 
 
 def test_nothing_runs_when_the_game_does_not_verify(
@@ -268,6 +326,10 @@ def test_an_interrupt_stops_the_whole_command_and_lets_it_clean_up(
 
     assert process.returncode == 130, errors
     assert "interrupted: the game is unpacked" in errors
-    assert (game / "cleaned").read_text() == number.name
+    cleaned = game / "cleaned"
+    while not (cleaned.exists() and cleaned.read_text()):
+        assert time.monotonic() < deadline, "the command could not clean up"
+        time.sleep(0.05)
+    assert cleaned.read_text() == number.name
     assert not (game / "next").exists()
     assert not (game / "second").exists()

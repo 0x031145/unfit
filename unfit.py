@@ -41,7 +41,7 @@ from collections import Counter, deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import NamedTuple, TextIO
+from typing import BinaryIO, NamedTuple, TextIO
 
 UNFIT_VERSION = "0.3.0"
 EXTRACTOR_VERSION = "0.2.1"
@@ -5841,17 +5841,19 @@ def confirm_overwrite(dest: Path, *, overwrite: bool) -> None:
         raise UnfitError(f"destination is not empty: {dest} (use --overwrite)")
 
 
-def log_path_for(pack: PackFiles) -> Path:
+def log_path_for(pack_dir: Path, suffix: str = "") -> Path:
     """Build a timestamped log file path for this run.
 
     Args:
-        pack: The repack.
+        pack_dir: The repack folder.
+        suffix: What to add to the name, for a second log of a run.
 
     Returns:
         A path under the state folder's ``logs``.
     """
     stamp = time.strftime("%Y%m%d-%H%M%S")
-    return STATE_DIR / "logs" / f"{stamp}-{derive_dest_name(pack.pack_dir)[:40]}.log"
+    name = derive_dest_name(pack_dir)[:40]
+    return STATE_DIR / "logs" / f"{stamp}-{name}{suffix}.log"
 
 
 def run_check(pack: PackFiles, bar: ProgressBar) -> int:
@@ -7849,6 +7851,44 @@ def apply_settings(args: argparse.Namespace, settings: Settings) -> None:
 # --- after-unpack commands -----------------------------------------------------
 
 AFTER_UNPACK_FAILED = 3
+OUTPUT_INTERVAL = 0.1
+
+
+def create_after_unpack_log(pack_dir: Path) -> Path:
+    """Create the log of the after-unpack commands.
+
+    The pack's programs can write to the log folder from the sandbox, and this
+    log is written outside it. So the folder must not be a link, and the file
+    must be new: a link planted there would send the output to another file.
+
+    Args:
+        pack_dir: The command line's folder, which names the log.
+
+    Returns:
+        The new, empty log.
+
+    Raises:
+        UnfitError: When the log folder is a link.
+        OSError: When the log cannot be created, or exists.
+    """
+    path = log_path_for(pack_dir, "-after-unpack")
+    if path.parent.is_symlink():
+        raise UnfitError(f"the log folder is a link: {path.parent}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.touch(exist_ok=False)
+    return path
+
+
+def show_new_output(log: BinaryIO) -> None:
+    """Copy what was added to a log since the last call to the terminal.
+
+    Args:
+        log: The log, opened for reading.
+    """
+    sys.stdout.flush()
+    while chunk := log.read(CHUNK_SIZE):
+        sys.stdout.buffer.write(chunk)
+    sys.stdout.buffer.flush()
 
 
 def after_unpack_environment(pack_dir: Path, dest: Path | None) -> dict[str, str]:
@@ -7904,8 +7944,12 @@ def process_tree(pid: int) -> list[int]:
     return tree
 
 
-def run_user_command(command: str, environment: Mapping[str, str]) -> int:
+def run_user_command(command: str, environment: Mapping[str, str], log: Path) -> int:
     """Run one shell command of the user in the game folder.
+
+    It writes straight into the log, and this shows what arrives there. With
+    a pipe, a program it leaves running would be waited for, or be ended by
+    its next output.
 
     It stays in unfit's process group, so it can read from the terminal and
     gets Ctrl+C from it. Other signals reach only unfit, which passes them on
@@ -7916,13 +7960,15 @@ def run_user_command(command: str, environment: Mapping[str, str]) -> int:
     Args:
         command: The command.
         environment: See :func:`after_unpack_environment`.
+        log: The log to add the command and its output to.
 
     Returns:
         Its exit code, negative for the signal that ended it.
 
     Raises:
         KeyboardInterrupt: When unfit was interrupted in the meantime.
-        OSError: When the shell cannot start in the game folder.
+        OSError: When the shell cannot start in the game folder, or the log
+            cannot be written.
     """
     started: list[int] = []
     received: list[int] = []
@@ -7938,14 +7984,26 @@ def run_user_command(command: str, environment: Mapping[str, str]) -> int:
     try:
         for number in SANDBOX_SIGNALS:
             signal.signal(number, pass_on)
-        with subprocess.Popen(
-            ["/bin/sh", "-c", command], cwd=environment["UNFIT_DEST"], env=environment
-        ) as process:
-            started.append(process.pid)
-            for missed in received[-1:]:
-                pass_on(missed, None)
-            code = process.wait()
-            started.clear()
+        with log.open("ab", buffering=0) as sink, log.open("rb") as output:
+            sink.write(f"$ {command}\n".encode(errors="replace"))
+            output.seek(0, os.SEEK_END)
+            with subprocess.Popen(
+                ["/bin/sh", "-c", command],
+                cwd=environment["UNFIT_DEST"],
+                env=environment,
+                stdout=sink,
+                stderr=subprocess.STDOUT,
+            ) as process:
+                started.append(process.pid)
+                for missed in received[-1:]:
+                    pass_on(missed, None)
+                while process.poll() is None:
+                    with contextlib.suppress(subprocess.TimeoutExpired):
+                        process.wait(OUTPUT_INTERVAL)
+                    show_new_output(output)
+                code = process.returncode
+                started.clear()
+            show_new_output(output)
     finally:
         for number, handler in previous.items():
             signal.signal(number, handler)
@@ -7975,29 +8033,38 @@ def run_after_unpack(args: argparse.Namespace) -> int:
     pack_dir = args.pack_dir.expanduser().resolve()
     dest = None if args.dest is None else args.dest.expanduser().resolve()
     environment = after_unpack_environment(pack_dir, dest)
+    try:
+        log = create_after_unpack_log(pack_dir)
+    except (UnfitError, OSError) as error:
+        LOGGER.error("failed: no after-unpack command ran, no log: %s", error)
+        return AFTER_UNPACK_FAILED
     for command in args.after_unpack:
         print(f"running after-unpack command: {command}", flush=True)
         try:
-            code = run_user_command(command, environment)
+            code = run_user_command(command, environment, log)
         except KeyboardInterrupt:
             LOGGER.error(
                 "interrupted: the game is unpacked, but this after-unpack command "
-                "was stopped: %s",
+                "was stopped: %s (log: %s)",
                 command,
+                log,
             )
             return 130
         except OSError as error:
-            LOGGER.error("failed: cannot start after-unpack command: %s", error)
+            LOGGER.error("failed: cannot run after-unpack command: %s", error)
             return AFTER_UNPACK_FAILED
         if code != 0:
             how = f"exited with {code}" if code > 0 else f"was ended by signal {-code}"
             LOGGER.error(
-                "failed: the game is unpacked, but this after-unpack command %s: %s",
+                "failed: the game is unpacked, but this after-unpack command %s: %s "
+                "(log: %s)",
                 how,
                 command,
+                log,
             )
             return AFTER_UNPACK_FAILED
-    print(f"done: {len(args.after_unpack)} after-unpack command(s) succeeded")
+    count = len(args.after_unpack)
+    print(f"done: {count} after-unpack command(s) succeeded (log: {log})")
     return 0
 
 
@@ -8743,7 +8810,7 @@ def run_mode(args: argparse.Namespace, bar: ProgressBar) -> int:
         return run_check(pack, bar)
 
     tools = Toolchain(detect_wine(args.wine), ensure_extractor(args.extractor))
-    log_path = log_path_for(pack)
+    log_path = log_path_for(pack.pack_dir)
     check_windows_ansi(extractor_dir(pack))
     if args.list:
         return run_list(
