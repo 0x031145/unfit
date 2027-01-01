@@ -43,6 +43,7 @@ with every file intact.**
 - [Requirements](#requirements)
 - [Installation](#installation)
 - [Usage](#usage)
+- [Optional volumes](#optional-volumes)
 - [Settings file](#settings-file)
 - [After-unpack commands](#after-unpack-commands)
 - [Memory and priority](#memory-and-priority)
@@ -80,6 +81,8 @@ end you know whether every file is right.
   volume takes under a minute) and tells the extractor to skip its own check.
 - Skips missing optional volumes (`fg-optional-*`, `fg-selective-*`); with
   `--allow-partial`, also damaged or missing required ones.
+- Unpacks only the languages and extras you want, when a pack has
+  [optional volumes](#optional-volumes) for them.
 - Checks free space against the real unpacked size before writing 20+ GB,
   and paths against what `unarc.dll` can represent.
 - Keeps its own Wine prefix, silences Wine's diagnostics, and shows progress
@@ -183,6 +186,12 @@ files that came from it:
 unfit "Some Game [FitGirl Repack]" --allow-partial
 ```
 
+Leave out the languages you do not play in, and the bonus soundtrack:
+
+```sh
+unfit "Some Game [FitGirl Repack]" --languages english --skip-optional bonus
+```
+
 Use less memory, as a share of the RAM or as an amount:
 
 ```sh
@@ -231,6 +240,8 @@ and the last line then says `needed a retry`.
 | `--finish` | work on an already unpacked folder: repair, replay post-install steps, verify. With `-d DIR`, the argument is the pack folder (its `setup.exe` is read for install-script commands) and `DIR` the unpacked folder |
 | `--overwrite` | allow a non-empty destination; what was already there is never cleaned up as installer leftovers |
 | `--allow-partial` | skip damaged or missing required volumes instead of aborting (missing optional volumes are always skipped) |
+| `--languages NAMES` | skip optional volumes that are only for other languages, e.g. `english,japanese`; default `all`, see [Optional volumes](#optional-volumes) |
+| `--skip-optional NAMES` | skip optional volumes by a part of their name, e.g. `bonus,german-vo`, or `all` of them; default `none` |
 | `--max-memory LIMIT` | most memory the whole run may use: a share of the RAM (`60%`) or an amount (`8G`); default `75%`, see [Memory and priority](#memory-and-priority) |
 | `--after-unpack COMMAND` | run a shell command in the game folder after a successful run, instead of those in the settings file; can be repeated, see [After-unpack commands](#after-unpack-commands) |
 | `--no-after-unpack` | do not run the after-unpack commands of the settings file |
@@ -274,6 +285,33 @@ and the last line then says `needed a retry`.
 | `3` | the game unpacked fine, but an [after-unpack command](#after-unpack-commands) failed |
 | `130` | interrupted |
 
+## Optional volumes
+
+Many FitGirl packs have volumes you can do without, such as
+`fg-optional-german-vo.bin` (voice-overs), `fg-selective-french.bin`
+(languages) and `fg-optional-bonus-soundtrack.bin`. You can leave them out of
+the download. Of those in the pack folder, unfit unpacks all, unless you
+choose:
+
+- `--languages english,japanese` skips the volumes that are only for other
+  languages. Volumes without a language in their name are not affected.
+  `mexican` and `brazilian` are languages of their own, as in the file names.
+- `--skip-optional bonus,german-vo` skips the volumes with these words in
+  their name, whatever `--languages` says.
+
+Both can go into the [settings file](#settings-file), so you set them once.
+An optional volume can also switch a game to its language, so skipping the
+others helps when a game starts in the wrong one.
+
+Good to know:
+
+- A game needs at least one of its `fg-selective-*` languages. When none of
+  those in the pack folder is in `--languages`, unfit keeps them all and says
+  so.
+- Skipped volumes are not hashed either, so a damaged one does not matter.
+- When you run `--finish` with the pack folder, give the same options again.
+- To add a skipped volume later, unpack the pack again.
+
 ## Settings file
 
 Options you would otherwise type every time can go into
@@ -286,6 +324,8 @@ unfit never creates or changes it. Every setting is optional too:
 games-dir = /mnt/games
 max-memory = 60%
 wine = ~/wine/bin/wine
+languages = english, japanese
+skip-optional = bonus, credits
 ```
 
 | Setting | Meaning |
@@ -293,6 +333,8 @@ wine = ~/wine/bin/wine
 | `games-dir` | folder that games are unpacked into, each in a folder with the pack's name; default `~/Games` |
 | `max-memory` | like `--max-memory` |
 | `wine` | like `--wine` |
+| `languages` | like `--languages` |
+| `skip-optional` | like `--skip-optional` |
 
 A `[hooks]` section holds the
 [after-unpack commands](#after-unpack-commands).
@@ -407,7 +449,7 @@ user namespaces), and on macOS, unfit warns and runs unsandboxed;
 2. Stops when `setup.exe`, the checksum list or a required volume is
    missing, naming every missing file, and then hashes each present volume.
    Missing `fg-selective-*` and `fg-optional-*` volumes are ignored (optional
-   downloads). Missing or damaged required volumes abort unless
+   downloads), and so are those you [skip](#optional-volumes). Missing or damaged required volumes abort unless
    `--allow-partial` is set, in which case they are passed to the extractor
    as `--exclude` and the final check reports the files that came from them.
    DODI packs skip this step.
@@ -754,7 +796,9 @@ its real Wine in the sandbox; point `--wine` at the Wine binary itself.
 - When an optional volume is left out, its files' checksums may still be
   added to `fitgirl.md5` (`copy /b fitgirl.md5+*.addon`): the extractor
   copies every `.addon` list the installer carries, whichever parts are
-  present. Those files are then reported missing.
+  present. unfit takes a list out again when none of its files is there,
+  unless it is named after a volume that was unpacked. Files of a left-out
+  volume that the pack lists in any other way are still reported missing.
 - Install-script commands are only found in Inno Setup 5.1.5+ installers
   whose loader table and setup header have the layout described above.
 - Paths must be representable in Windows-1252 (basically ASCII), and only

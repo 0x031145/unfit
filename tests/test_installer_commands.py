@@ -696,6 +696,68 @@ def test_a_missing_archive_is_skipped(
     assert not (dest / "Game/Audio/Speech").exists()
 
 
+def leave_out_speech(pack: Path, dest: Path) -> None:
+    """Make the speech volume one that is listed but was not downloaded."""
+    (dest / "Game/Audio/Speech.fgpack.x5").unlink(missing_ok=True)
+    for path in dest.rglob("*.fgpack"):
+        path.unlink()
+    listing = f"{md5(b'volume')} *..\\fg-selective-speech.bin\r\n"
+    write(pack / "MD5/fitgirl-bins.md5", listing.encode())
+
+
+def test_files_of_a_volume_left_out_are_not_missing(
+    tmp_path: Path,
+    fake_wine: Path,
+    extractor_stub: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    pack, dest = make_pack(tmp_path, AUDIO_SCRIPT), make_audio_unpacked(tmp_path)
+    leave_out_speech(pack, dest)
+
+    first = finish_audio(pack, dest, fake_wine, extractor_stub)
+    output = capsys.readouterr().out
+    second = unfit.main([str(dest), "--finish", "--wine", str(fake_wine)])
+
+    assert first == 0, output
+    assert "not installed: 2 file(s) of optional volumes (Speech.addon)" in output
+    assert "verified 2 files: 2 ok, 0 bad, 0 missing" in output
+    assert second == 0, "the checksum list no longer names them"
+
+
+def test_a_volume_that_is_partly_there_still_misses_files(
+    tmp_path: Path,
+    fake_wine: Path,
+    extractor_stub: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    pack, dest = make_pack(tmp_path, AUDIO_SCRIPT), make_audio_unpacked(tmp_path)
+    leave_out_speech(pack, dest)
+    name, data = next(iter(SPEECH.items()))
+    write(dest / "Game/Audio/Speech" / name, data)
+
+    code = finish_audio(pack, dest, fake_wine, extractor_stub)
+    output = capsys.readouterr().out
+
+    assert code == 1
+    assert "not installed" not in output
+    assert "3 ok, 0 bad, 1 missing" in output
+
+
+def test_a_list_named_after_an_unpacked_volume_does_not_count(tmp_path: Path) -> None:
+    for name in ("German.addon", "ger.addon", "fra.addon", "extras.addon"):
+        write(tmp_path / "_Redist" / name, f"{md5(b'x')} *..\\{name}.pak".encode())
+    optional = unfit.OptionalVolumes(
+        unpacked=("fg-optional-german-vo.bin",), skipped=("fg-optional-french-vo.bin",)
+    )
+
+    addons = unfit.left_out_addons(tmp_path, optional)
+
+    assert addons == {
+        "fra.addon": frozenset({"fra.addon.pak"}),
+        "extras.addon": frozenset({"extras.addon.pak"}),
+    }
+
+
 def test_an_archive_without_an_extractor_fails_before_unpacking(
     tmp_path: Path, fake_wine: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -1041,6 +1103,26 @@ def test_finish_unpacks_each_voice_volume_before_its_patch(
     assert sorted(path.name for path in dest.iterdir()) == ["Data", "_Redist"]
     assert "removed the installer's temp folder(s) mover" in output
     assert "3 ok, 0 bad, 0 missing" in output
+
+
+def test_a_skipped_voice_volume_is_not_unpacked_again(
+    tmp_path: Path,
+    fake_wine: Path,
+    extractor_stub: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    pack, dest = make_voice_pack(tmp_path)
+    manifest = dest / "_Redist/fitgirl.md5"
+    lines = manifest.read_text().splitlines(keepends=True)
+    manifest.write_text("".join(line for line in lines if "a.stream" not in line))
+
+    code = finish_audio(pack, dest, fake_wine, extractor_stub, "--skip-optional", "a")
+    output = capsys.readouterr().out
+
+    assert code == 0, output
+    assert (dest / "Data/b.stream").read_bytes() == b"b"
+    assert not (dest / "Data/a.stream").exists()
+    assert "unpacked fg-optional-a-vo.bin again" not in output
 
 
 def test_finish_twice_does_not_unpack_the_voices_again(

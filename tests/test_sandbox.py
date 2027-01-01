@@ -233,6 +233,8 @@ def test_a_missing_bwrap_is_named_in_the_warning(
         ("pack", "--finish", "--no-post-install", "-v"),
         ("pack", "--finish", "-d", "game", "--skip-verify"),
         ("pack", "--list", "--allow-partial", "--no-progress"),
+        ("pack", "-d", "game", "--languages", "english,thai", "--skip-optional", "x"),
+        ("pack", "-d", "game", "--languages", "all", "--skip-optional", "none"),
     ],
 )
 def test_the_run_inside_gets_the_same_options_with_resolved_paths(

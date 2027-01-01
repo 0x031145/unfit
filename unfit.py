@@ -148,17 +148,27 @@ class UnfitError(Exception):
 
 
 @dataclasses.dataclass(frozen=True)
+class OptionalVolumes:
+    """What happens to the optional volumes of a pack, by file name."""
+
+    unpacked: tuple[str, ...] = ()
+    skipped: tuple[str, ...] = ()
+    absent: tuple[str, ...] = ()
+
+
+@dataclasses.dataclass(frozen=True)
 class PackFiles:
     """Files that make up one repack.
 
     ``volumes_manifest`` is None for packs that ship no volume checksums
-    (DODI).
+    (DODI). ``volumes`` leaves out the optional volumes the user skips.
     """
 
     pack_dir: Path
     setup: Path
     volumes: tuple[Path, ...]
     volumes_manifest: Path | None
+    optional: OptionalVolumes = OptionalVolumes()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -621,6 +631,231 @@ def is_optional_volume(relative_path: str) -> bool:
     """
     name = PurePosixPath(relative_path).name.lower()
     return any(name.startswith(prefix) for prefix in OPTIONAL_VOLUME_PREFIXES)
+
+
+# --- choosing optional volumes -------------------------------------------------
+
+SELECTIVE_VOLUME_PREFIX = "fg-selective-"
+# The languages volumes are named after. "mexican" and "brazilian" stand for
+# Latin American Spanish and Brazilian Portuguese.
+VOLUME_LANGUAGES = frozenset(
+    {
+        "arabic",
+        "brazilian",
+        "bulgarian",
+        "chinese",
+        "croatian",
+        "czech",
+        "danish",
+        "dutch",
+        "english",
+        "finnish",
+        "french",
+        "german",
+        "greek",
+        "hebrew",
+        "hindi",
+        "hungarian",
+        "indonesian",
+        "italian",
+        "japanese",
+        "korean",
+        "malay",
+        "mexican",
+        "norwegian",
+        "persian",
+        "polish",
+        "portuguese",
+        "romanian",
+        "russian",
+        "serbian",
+        "slovak",
+        "spanish",
+        "swedish",
+        "thai",
+        "turkish",
+        "ukrainian",
+        "vietnamese",
+    }
+)
+
+
+@dataclasses.dataclass(frozen=True)
+class VolumeChoice:
+    """Which optional volumes the user wants.
+
+    ``skip`` has names as :func:`volume_label` gives them, or ``all``;
+    ``languages`` is empty when every language is wanted.
+    """
+
+    skip: tuple[str, ...] = ()
+    languages: tuple[str, ...] = ()
+
+
+def volume_label(name: str) -> str:
+    """Return the part of an optional volume's name that says what is in it.
+
+    Args:
+        name: A file name such as ``fg-optional-german-vo.bin``, or a part.
+
+    Returns:
+        Lowercase words joined by hyphens, such as ``german-vo``.
+    """
+    label = name.strip().lower().removesuffix(EXTRACTOR_VOLUME_SUFFIX)
+    for prefix in OPTIONAL_VOLUME_PREFIXES:
+        label = label.removeprefix(prefix)
+    return "-".join(re.findall(r"[^\W_]+", label))
+
+
+def has_label(volume: str, name: str) -> bool:
+    """Tell whether a volume's label contains a name, as whole words.
+
+    Args:
+        volume: The volume's file name.
+        name: The name, e.g. ``german`` or ``german-vo``.
+
+    Returns:
+        True when it does.
+    """
+    return f"-{volume_label(name)}-" in f"-{volume_label(volume)}-"
+
+
+def parse_skip_optional(value: str) -> tuple[str, ...]:
+    """Read a ``--skip-optional`` value.
+
+    Args:
+        value: Names separated by commas, or ``none``.
+
+    Returns:
+        The labels to skip.
+    """
+    labels = tuple(filter(None, map(volume_label, value.split(","))))
+    return () if labels == ("none",) else labels
+
+
+def parse_languages(value: str) -> tuple[str, ...]:
+    """Read a ``--languages`` value.
+
+    Args:
+        value: Languages separated by commas, or ``all``.
+
+    Returns:
+        The languages; empty for all of them.
+
+    Raises:
+        argparse.ArgumentTypeError: For a language no volume is named after,
+            since a typing mistake would skip the volumes that are wanted.
+    """
+    languages = tuple(filter(None, map(volume_label, value.split(","))))
+    if languages == ("all",):
+        return ()
+    unknown = [name for name in languages if name not in VOLUME_LANGUAGES]
+    if unknown:
+        raise argparse.ArgumentTypeError(
+            f"unknown language {', '.join(unknown)}; "
+            f"known: all, {', '.join(sorted(VOLUME_LANGUAGES))}"
+        )
+    return languages
+
+
+def other_languages(volumes: Sequence[str], languages: Sequence[str]) -> list[str]:
+    """List the volumes that are only for languages the user does not want.
+
+    A game needs at least one of its ``fg-selective-*`` languages. When none
+    of those present is wanted, they are all kept.
+
+    Args:
+        volumes: File names of the optional volumes in the pack folder.
+        languages: The wanted languages; empty for all.
+
+    Returns:
+        The volumes to skip.
+    """
+    if not languages:
+        return []
+    spoken = {name: set(volume_label(name).split("-")) for name in volumes}
+    unwanted = [
+        name
+        for name, words in spoken.items()
+        if words & VOLUME_LANGUAGES and not words & set(languages)
+    ]
+    selective = [
+        name
+        for name, words in spoken.items()
+        if name.lower().startswith(SELECTIVE_VOLUME_PREFIX) and words & VOLUME_LANGUAGES
+    ]
+    if selective and set(selective) <= set(unwanted):
+        print(
+            f"note: no {' or '.join(languages)} among {', '.join(selective)}; the "
+            "game needs one of them, so all are kept"
+        )
+        return [name for name in unwanted if name not in selective]
+    return unwanted
+
+
+def choose_optional(pack_dir: Path, choice: VolumeChoice) -> OptionalVolumes:
+    """Decide which optional volumes of a pack to unpack, and say so.
+
+    Args:
+        pack_dir: The repack folder.
+        choice: What the user wants.
+
+    Returns:
+        The optional volumes that are unpacked, skipped, and not downloaded.
+
+    Raises:
+        UnfitError: When the pack's checksum list cannot be read.
+    """
+    present = sorted(
+        path.name
+        for path in pack_dir.iterdir()
+        if path.is_file() and is_fitgirl_volume(path) and is_optional_volume(path.name)
+    )
+    manifest = find_volumes_manifest(pack_dir)
+    listed = read_md5_manifest(manifest) if manifest is not None else {}
+    lowered = {name.lower() for name in present}
+    absent = tuple(
+        name
+        for name in sorted(PurePosixPath(relative).name for relative in listed)
+        if is_optional_volume(name) and name.lower() not in lowered
+    )
+    others = other_languages(present, choice.languages)
+    skipped = tuple(
+        name
+        for name in present
+        if name in others
+        or any(label == "all" or has_label(name, label) for label in choice.skip)
+    )
+    known = (*present, *absent)
+    for label in choice.skip:
+        if (
+            known
+            and label != "all"
+            and not any(has_label(name, label) for name in known)
+        ):
+            print(f"note: no optional volume matches {label}: {', '.join(known)}")
+    if skipped:
+        print(f"skipping optional volume(s): {', '.join(skipped)}")
+    unpacked = tuple(name for name in present if name not in skipped)
+    return OptionalVolumes(unpacked, skipped, absent)
+
+
+def without_skipped(pack: PackFiles, choice: VolumeChoice) -> PackFiles:
+    """Leave the optional volumes the user does not want out of a pack.
+
+    Args:
+        pack: The repack.
+        choice: What the user wants.
+
+    Returns:
+        The pack without them.
+
+    Raises:
+        UnfitError: When the pack's checksum list cannot be read.
+    """
+    optional = choose_optional(pack.pack_dir, choice)
+    volumes = tuple(path for path in pack.volumes if path.name not in optional.skipped)
+    return dataclasses.replace(pack, volumes=volumes, optional=optional)
 
 
 def hash_file(
@@ -1421,7 +1656,12 @@ def verify_bins(pack: PackFiles, bar: ProgressBar) -> VerifyReport:
         raise UnfitError(
             f"{pack.pack_dir.name} ships no volume checksums; nothing to check"
         )
-    manifest = read_md5_manifest(pack.volumes_manifest)
+    skipped = {name.lower() for name in pack.optional.skipped}
+    manifest = {
+        relative: digest
+        for relative, digest in read_md5_manifest(pack.volumes_manifest).items()
+        if PurePosixPath(relative).name.lower() not in skipped
+    }
     report = verify_against_manifest(pack.pack_dir, manifest, bar)
     for relative in report.ok:
         print(f"  {relative}: ok")
@@ -1499,12 +1739,106 @@ def repair_layout(dest: Path, manifest: Mapping[str, str] | None = None) -> None
     apply_moves(moves)
 
 
-def post_extract_verify(dest: Path, bar: ProgressBar) -> VerifyReport | None:
+def names_volume(stem: str, volume: str) -> bool:
+    """Tell whether a checksum list is named after an optional volume.
+
+    Args:
+        stem: The list's name without ``.addon``; languages are often cut to
+            their first three letters, such as ``ger``.
+        volume: The volume's file name.
+
+    Returns:
+        True when it is.
+    """
+    short = len(stem) == 3 and any(
+        word.startswith(stem.lower()) for word in volume_label(volume).split("-")
+    )
+    return short or has_label(volume, stem)
+
+
+def left_out_addons(dest: Path, optional: OptionalVolumes) -> dict[str, frozenset[str]]:
+    """Read the checksum lists that may belong to volumes left out of this run.
+
+    The extractor copies every ``_Redist/NAME.addon`` the installer carries,
+    and some packs add them all to ``fitgirl.md5``. Read before that, they
+    tell which files belong together. A list named after a volume that was
+    unpacked, such as ``german.addon``, does not count.
+
+    Args:
+        dest: Unpacked folder, before the post-install steps.
+        optional: What happened to the optional volumes.
+
+    Returns:
+        The files of each list that ``fitgirl.md5`` does not have yet.
+    """
+    left_out = (*optional.skipped, *optional.absent)
+    folder = dest / "_Redist"
+    if not left_out or not folder.is_dir():
+        return {}
+    addons: dict[str, frozenset[str]] = {}
+    try:
+        base = (destination_manifest(dest) or {}).keys()
+        for path in sorted(folder.iterdir()):
+            if path.suffix.lower() != ".addon" or not path.is_file():
+                continue
+            named = functools.partial(names_volume, path.stem)
+            if any(map(named, optional.unpacked)) and not any(map(named, left_out)):
+                continue
+            addons[path.name] = frozenset(read_md5_manifest(path).keys() - base)
+    except (UnfitError, OSError) as error:
+        LOGGER.warning("checksum lists of optional volumes not read: %s", error)
+    return addons
+
+
+def drop_left_out_files(
+    dest: Path, report: VerifyReport, addons: Mapping[str, frozenset[str]]
+) -> None:
+    """Forget the missing files of optional volumes that were left out.
+
+    Only a list without a single file in the game folder counts: when some of
+    its files are there, the volume was unpacked and the rest is missing. The
+    entries also leave ``fitgirl.md5``, as if the installer had not added
+    them, so a later ``--finish`` does not miss them either.
+
+    Args:
+        dest: Unpacked folder.
+        report: The verification outcome, changed in place.
+        addons: See :func:`left_out_addons`.
+
+    Raises:
+        OSError: When ``fitgirl.md5`` cannot be rewritten.
+    """
+    missing = set(report.missing)
+    dropped: set[str] = set()
+    for name, files in addons.items():
+        if files and files <= missing:
+            dropped |= files
+            print(f"not installed: {len(files)} file(s) of optional volumes ({name})")
+    if not dropped:
+        return
+    report.missing = [name for name in report.missing if name not in dropped]
+    report.total -= len(dropped)
+    manifest = dest / "_Redist/fitgirl.md5"
+    lines = manifest.read_bytes().splitlines(keepends=True)
+    replace_file(
+        manifest,
+        b"".join(
+            line
+            for line in lines
+            if not parse_md5_manifest(decode_pack_text(line)).keys() & dropped
+        ),
+    )
+
+
+def post_extract_verify(
+    dest: Path, bar: ProgressBar, addons: Mapping[str, frozenset[str]] | None = None
+) -> VerifyReport | None:
     """Repair misplaced files, then verify the destination against FitGirl's list.
 
     Args:
         dest: Unpacked folder.
         bar: Progress renderer for hashing.
+        addons: Files that may be missing, see :func:`left_out_addons`.
 
     Returns:
         Which files matched, differed or were missing; None without a manifest.
@@ -1518,6 +1852,7 @@ def post_extract_verify(dest: Path, bar: ProgressBar) -> VerifyReport | None:
 
     repair_layout(dest, manifest)
     report = verify_against_manifest(dest, manifest, bar)
+    drop_left_out_files(dest, report, addons or {})
     print(f"verified {report.total} files: {describe_report(report)}")
     for entry in report.bad:
         print(f"  BAD     {entry.path}: expected {entry.expected}, got {entry.actual}")
@@ -3679,8 +4014,8 @@ def run_post_install(
     wine: Path,
     *,
     setup: Path | None = None,
-    workers: int | None = None,
     extractor: Callable[[], Path] | None = None,
+    skipped: Sequence[str] = (),
 ) -> int:
     """Replay the pack's ``build*.bat`` scripts and the commands in ``setup.exe``.
 
@@ -3691,9 +4026,9 @@ def run_post_install(
         dest: Unpacked folder.
         wine: Wine binary for helpers that only exist as Windows programs.
         setup: The pack's installer; None skips its commands.
-        workers: Parallel chains for run lists; half the CPU threads by default.
         extractor: Returns ``fitgirl-extractor.exe`` for archives the install
             script unpacks from the game folder.
+        skipped: Optional volumes in the pack folder that are not wanted.
 
     Returns:
         0 when there was nothing to do or everything ran, 1 on failure.
@@ -3710,7 +4045,7 @@ def run_post_install(
     except (UnfitError, OSError) as error:
         LOGGER.error("post-install: not replayed, %s", error)
         return 1
-    parallel = workers or max(1, (os.cpu_count() or 2) // 2)
+    parallel = max(1, (os.cpu_count() or 2) // 2)
     named = {
         action.script.lower()
         for action in actions or ()
@@ -3723,7 +4058,8 @@ def run_post_install(
             return code
     if setup is None or not actions:
         return 0
-    replay = InstallerReplay(setup, scripts, extractor, parallel)
+    unwanted = frozenset(name.lower() for name in skipped)
+    replay = InstallerReplay(setup, scripts, extractor, parallel, unwanted)
     return replay_installer_commands(dest, wine, replay, actions)
 
 
@@ -5200,6 +5536,7 @@ class InstallerReplay:
     scripts: BuildScripts | None
     extractor: Callable[[], Path] | None
     workers: int
+    skipped: frozenset[str] = frozenset()
 
 
 class InstallerReplayer:
@@ -5297,8 +5634,9 @@ class InstallerReplayer:
     def unpack_volume(self, action: VolumeUnpack) -> None:
         """Unpack a volume again when its file was overwritten by another one.
 
-        Without the volume in the pack, the commands up to the next unpack
-        are skipped: they would apply another volume's file.
+        When the volume is not in the pack or the user skips it, the commands
+        up to the next unpack are skipped: they would apply another volume's
+        file.
 
         Args:
             action: The volume and its target folder.
@@ -5307,6 +5645,9 @@ class InstallerReplayer:
             UnfitError: When the extractor fails.
         """
         if action.volume.lower() not in self._redo:
+            return
+        if action.volume.lower() in self._replay.skipped:
+            self._skip_segment = True
             return
         pack_dir = self._replay.setup.parent
         volume = resolve_case_insensitive(pack_dir, action.volume)
@@ -5581,7 +5922,11 @@ def print_dry_run(
         tools,
         source,
         dest,
-        ExtractFlags(skip_bin_check=True, skip_verify=True, exclude=exclude),
+        ExtractFlags(
+            skip_bin_check=True,
+            skip_verify=True,
+            exclude=(*exclude, *pack.optional.skipped),
+        ),
     )
     if source != pack.pack_dir:
         print(f"would link the volumes as *{EXTRACTOR_VOLUME_SUFFIX} in {source}")
@@ -7038,6 +7383,7 @@ class FinishSteps:
     verify: bool
     extractor: Callable[[], Path] | None = None
     keep: frozenset[str] = frozenset()
+    optional: OptionalVolumes = OptionalVolumes()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -7077,12 +7423,17 @@ def finish_destination(
         The post-install exit code and the verification report.
     """
     post_code = 0
+    addons = left_out_addons(dest, steps.optional)
     if steps.post_install:
         repair_layout(dest)
         post_code = run_post_install(
-            dest, wine, setup=steps.setup, extractor=steps.extractor
+            dest,
+            wine,
+            setup=steps.setup,
+            extractor=steps.extractor,
+            skipped=steps.optional.skipped,
         )
-    report = post_extract_verify(dest, bar) if steps.verify else None
+    report = post_extract_verify(dest, bar, addons) if steps.verify else None
     result = FinishResult(post_code, report)
     if steps.post_install and steps.verify and result.ok:
         remove_temp_folders(dest, steps.setup, steps.keep)
@@ -7216,9 +7567,10 @@ def run_extract(
         if not options.skip_md5
         else ()
     )
+    left_out = (*exclude, *pack.optional.skipped)
     keep = top_level_names(options.dest)
     with extractor_source(pack) as source:
-        total = measure_unpacked_size(source, tools, options.log_path, exclude=exclude)
+        total = measure_unpacked_size(source, tools, options.log_path, exclude=left_out)
         ensure_free_space(options.dest, total)
         usable = [volume for volume in pack.volumes if volume.name not in exclude]
         print(
@@ -7237,7 +7589,7 @@ def run_extract(
             tools,
             options,
             ProgressTarget(bar, options.dest, total),
-            exclude,
+            left_out,
             read_thread_fills(pack.setup),
             keep,
             read_lead_volumes(pack.setup, usable),
@@ -7254,6 +7606,7 @@ def run_extract(
             verify=not options.skip_verify,
             extractor=lambda: tools.extractor,
             keep=keep,
+            optional=pack.optional,
         ),
     )
     if exclude:
@@ -7311,6 +7664,8 @@ class Settings:
     games_dir: Path | None = None
     max_memory: int | None = None
     wine: Path | None = None
+    languages: tuple[str, ...] = ()
+    skip_optional: tuple[str, ...] = ()
     after_unpack: Sequence[str] = ()
 
 
@@ -7369,6 +7724,8 @@ SETTING_PARSERS: Mapping[str, Mapping[str, Callable[[str], object]]] = {
         "games-dir": parse_full_path,
         "max-memory": parse_max_memory,
         "wine": parse_full_path,
+        "languages": parse_languages,
+        "skip-optional": parse_skip_optional,
     },
     "hooks": {"after-unpack": parse_commands},
 }
@@ -7467,6 +7824,10 @@ def apply_settings(args: argparse.Namespace, settings: Settings) -> None:
         args.dest = games_dir / derive_dest_name(pack_dir)
     if args.max_memory is None:
         args.max_memory = settings.max_memory
+    if args.languages is None:
+        args.languages = settings.languages
+    if args.skip_optional is None:
+        args.skip_optional = settings.skip_optional
     if (
         settings.wine is not None
         and args.wine is None
@@ -7775,6 +8136,10 @@ def inner_arguments(args: argparse.Namespace, paths: SandboxPaths) -> list[str]:
     arguments += ["--wine", str(paths.wine), "--extractor", str(paths.extractor)]
     if args.max_memory is not None:
         arguments += ["--max-memory", f"{args.max_memory // MEMORY_UNITS['K']}K"]
+    if args.languages is not None:
+        arguments += ["--languages", ",".join(args.languages) or "all"]
+    if args.skip_optional is not None:
+        arguments += ["--skip-optional", ",".join(args.skip_optional) or "none"]
     for name, value in vars(args).items():
         if value is True:
             arguments.append("--" + name.replace("_", "-"))
@@ -8264,6 +8629,24 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
             f"an amount (8G); default {DEFAULT_MAX_MEMORY}%"
         ),
     )
+    parser.add_argument(
+        "--languages",
+        type=parse_languages,
+        metavar="NAMES",
+        help=(
+            "skip optional volumes that are only for other languages, e.g. "
+            "english,japanese; default: all"
+        ),
+    )
+    parser.add_argument(
+        "--skip-optional",
+        type=parse_skip_optional,
+        metavar="NAMES",
+        help=(
+            "skip optional volumes by a part of their name, e.g. bonus,german-vo, "
+            "or all of them with: all; default: none"
+        ),
+    )
     after_unpack = parser.add_mutually_exclusive_group()
     after_unpack.add_argument(
         "--after-unpack",
@@ -8332,13 +8715,15 @@ def run_mode(args: argparse.Namespace, bar: ProgressBar) -> int:
     sandboxed = run_sandboxed(args)
     if sandboxed is not None:
         return sandboxed
+    choice = VolumeChoice(args.skip_optional, args.languages)
     if args.finish:
         source = args.pack_dir.expanduser().resolve()
         if args.dest is None:
-            finish_dir, setup = source, None
+            finish_dir, setup, optional = source, None, OptionalVolumes()
         else:
             finish_dir, setup = args.dest.expanduser().resolve(), find_setup(source)
             check_separate(source, finish_dir)
+            optional = choose_optional(source, choice)
         return run_finish(
             finish_dir,
             detect_wine(args.wine),
@@ -8348,9 +8733,12 @@ def run_mode(args: argparse.Namespace, bar: ProgressBar) -> int:
                 post_install=not args.no_post_install,
                 verify=not args.skip_verify,
                 extractor=functools.partial(ensure_extractor, args.extractor),
+                optional=optional,
             ),
         )
     pack = find_pack_files(args.pack_dir.expanduser().resolve())
+    if not args.list:
+        pack = without_skipped(pack, choice)
     if args.check:
         return run_check(pack, bar)
 
