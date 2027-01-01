@@ -43,6 +43,7 @@ with every file intact.**
 - [Requirements](#requirements)
 - [Installation](#installation)
 - [Usage](#usage)
+- [Settings file](#settings-file)
 - [Memory and priority](#memory-and-priority)
 - [Sandbox](#sandbox)
 - [How it works](#how-it-works)
@@ -218,7 +219,7 @@ and the last line then says `needed a retry`.
 
 | Option | Meaning |
 | --- | --- |
-| `-d, --dest DIR` | destination (default `~/Games/<pack name without the [tag]>`) |
+| `-d, --dest DIR` | destination (default `~/Games/<pack name without the [tag]>`; the [settings file](#settings-file) can name another folder than `~/Games`) |
 | `--check` | hash the `.bin` volumes against the manifest, extract nothing |
 | `--list` | ask the extractor for the archive listing |
 | `--skip-md5` | skip volume verification (trusts the files) |
@@ -248,12 +249,14 @@ and the last line then says `needed a retry`.
 | `UNFIT_EXTRACTOR` | `fitgirl-extractor.exe`, like `--extractor` |
 | `UNFIT_DATA_DIR` | folder for the extractor and the Wine prefix |
 | `UNFIT_STATE_DIR` | folder for logs and staging folders |
+| `UNFIT_CONFIG_DIR` | folder of the [settings file](#settings-file) |
 
 ### Files
 
 | What | Linux | macOS |
 | --- | --- | --- |
 | extractor and Wine prefix (`wineprefix/`) | `~/.local/share/unfit/` | `~/Library/Application Support/unfit/` |
+| [settings file](#settings-file) (`settings.ini`), if you make one | `~/.config/unfit/` | `~/Library/Application Support/unfit/` |
 | one log per run (`logs/`) and staging folders (`staging/`) | `~/.local/state/unfit/` | `~/Library/Logs/unfit/` |
 
 ### Exit codes
@@ -262,8 +265,36 @@ and the last line then says `needed a retry`.
 | --- | --- |
 | `0` | success, including repaired layouts |
 | `1` | a volume or file failed verification, or unpacking failed |
-| `2` | environment or usage error, e.g. a missing tool |
+| `2` | environment or usage error, e.g. a missing tool or a mistake in the settings file |
 | `130` | interrupted |
+
+## Settings file
+
+Options you would otherwise type every time can go into
+`~/.config/unfit/settings.ini` (on macOS
+`~/Library/Application Support/unfit/settings.ini`). The file is optional, and
+unfit never creates or changes it. Every setting is optional too:
+
+```ini
+[defaults]
+games-dir = /mnt/games
+max-memory = 60%
+wine = ~/wine/bin/wine
+```
+
+| Setting | Meaning |
+| --- | --- |
+| `games-dir` | folder that games are unpacked into, each in a folder with the pack's name; default `~/Games` |
+| `max-memory` | like `--max-memory` |
+| `wine` | like `--wine` |
+
+Paths are full paths or start with `~`. The command line goes first, then
+the [environment variables](#environment-variables), then the settings file.
+Comments go on a line of their own, starting with `#` or `;`.
+
+An unknown section or setting, or a value unfit cannot use, stops the run
+before anything is unpacked. The pack's programs cannot see the file in the
+[sandbox](#sandbox).
 
 ## Memory and priority
 

@@ -10,8 +10,9 @@ before changing replay logic.
   users link onto their `PATH`. Keep it a single file without third-party
   imports.
 - `tests/`: pytest suite. `conftest.py` has the shared fixtures: `sandbox`
-  (isolated data and state folders), `make_pack`, `make_wine` (a fake Wine
-  made from a Python script) and `extractor_stub`.
+  (isolated data and state folders), `config_dir` (an empty folder for the
+  settings file, in every test), `make_pack`, `make_wine` (a fake Wine made
+  from a Python script) and `extractor_stub`.
 - `pyproject.toml`: dev tools and their settings (ruff, mypy, pytest).
 - `.github/workflows/ci.yml`: lint and type check, tests on Linux and macOS.
 
@@ -36,6 +37,8 @@ All three must pass before a commit.
 - Catch specific exceptions, never swallow one silently; report through
   `LOGGER`, and raise `UnfitError` for problems the user has to act on.
 - Constants go at module level in upper case, next to related ones.
+- A new setting for `settings.ini` is a field in `Settings`, a parser in
+  `SETTING_PARSERS`, a use in `apply_settings` and a row in the README.
 
 ## Safety rules
 

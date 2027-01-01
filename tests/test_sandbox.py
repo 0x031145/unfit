@@ -157,6 +157,30 @@ def test_the_pack_runs_without_home_network_or_write_access_to_the_pack(
 
 
 @pytest.mark.real_sandbox
+@pytest.mark.skipif(not bwrap_works(), reason="needs a working bubblewrap")
+def test_the_settings_file_reaches_the_run_inside(
+    sandbox: Path,
+    pack: Path,
+    make_wine: Callable[[str], Path],
+    extractor_stub: Path,
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("UNFIT_WINE", raising=False)
+    monkeypatch.setenv("UNFIT_TEST_SECRET", str(config_dir / unfit.SETTINGS_NAME))
+    (config_dir / unfit.SETTINGS_NAME).write_text(
+        f"[defaults]\ngames-dir = {sandbox / 'games'}\nwine = {make_wine(FAKE_WINE)}\n"
+    )
+
+    code = unfit.main([str(pack), "--extractor", str(extractor_stub), "--no-progress"])
+
+    dest = sandbox / "games/Example Game"
+    assert code == 0
+    assert (dest / "payload.bin").read_bytes() == b"game data"
+    assert json.loads((dest / "report.json").read_text())["secret_visible"] is False
+
+
+@pytest.mark.real_sandbox
 def test_no_sandbox_runs_in_process_without_a_warning(
     caplog: pytest.LogCaptureFixture,
 ) -> None:

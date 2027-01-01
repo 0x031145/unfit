@@ -23,6 +23,16 @@ def run_in_process(
         monkeypatch.setattr(unfit, "run_sandboxed", lambda _args: None)
 
 
+@pytest.fixture(autouse=True)
+def config_dir(
+    tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> Path:
+    """Keep the developer's own settings file out of every test."""
+    folder = tmp_path_factory.mktemp("config")
+    monkeypatch.setattr(unfit, "CONFIG_DIR", folder)
+    return folder
+
+
 @pytest.fixture
 def sandbox(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """Send unfit's data, prefix and log directories into the test folder."""

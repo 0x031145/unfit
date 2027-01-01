@@ -14,6 +14,7 @@ checksum list and are handed to the extractor through ``.bin`` links.
 from __future__ import annotations
 
 import argparse
+import configparser
 import contextlib
 import dataclasses
 import functools
@@ -91,8 +92,21 @@ def default_state_dir() -> Path:
     return user_dir("UNFIT_STATE_DIR", ".local/state/unfit", "Library/Logs/unfit")
 
 
+def default_config_dir() -> Path:
+    """Return the default folder for the settings file.
+
+    Returns:
+        ``$UNFIT_CONFIG_DIR``, or the platform default.
+    """
+    return user_dir(
+        "UNFIT_CONFIG_DIR", ".config/unfit", "Library/Application Support/unfit"
+    )
+
+
 DATA_DIR = default_data_dir()
 STATE_DIR = default_state_dir()
+CONFIG_DIR = default_config_dir()
+SETTINGS_NAME = "settings.ini"
 PREFIX_DIR = DATA_DIR / "wineprefix"
 EXTRACTOR_PATH = DATA_DIR / "fitgirl-extractor.exe"
 
@@ -7287,6 +7301,155 @@ def run_finish(dest: Path, wine: Path, bar: ProgressBar, steps: FinishSteps) -> 
     return code
 
 
+# --- settings file -------------------------------------------------------------
+
+
+@dataclasses.dataclass(slots=True)
+class Settings:
+    """The user's settings file; a setting it does not have is None."""
+
+    games_dir: Path | None = None
+    max_memory: int | None = None
+    wine: Path | None = None
+
+
+def parse_full_path(value: str) -> Path:
+    """Read a path from the settings file.
+
+    Args:
+        value: A full path, or one that starts with ``~``.
+
+    Returns:
+        The path, with ``~`` expanded.
+
+    Raises:
+        argparse.ArgumentTypeError: When the path is relative, since the folder
+            unfit is started from differs per run.
+    """
+    try:
+        path = Path(value).expanduser()
+    except RuntimeError as error:
+        raise argparse.ArgumentTypeError(f"{value!r}: {error}") from error
+    if not path.is_absolute():
+        raise argparse.ArgumentTypeError(
+            f"{value!r} is not a full path like /mnt/games or ~/Games"
+        )
+    return path
+
+
+# Every known setting by section. Its field in Settings has the same name, with
+# underscores; a parser raises ArgumentTypeError for a value it does not accept.
+SETTING_PARSERS: Mapping[str, Mapping[str, Callable[[str], object]]] = {
+    "defaults": {
+        "games-dir": parse_full_path,
+        "max-memory": parse_max_memory,
+        "wine": parse_full_path,
+    },
+}
+
+
+def parse_settings_file(path: Path) -> configparser.ConfigParser:
+    """Read the sections of a settings file, without looking at the values.
+
+    Args:
+        path: The settings file; it may be missing.
+
+    Returns:
+        The sections, none when there is no file.
+
+    Raises:
+        UnfitError: When the file is not a valid INI file.
+        OSError: When the file exists but cannot be read.
+    """
+    # "%" is an ordinary character, and [DEFAULT] a section like any other.
+    parser = configparser.ConfigParser(interpolation=None, default_section="")
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+        if "\0" in text:
+            raise UnfitError(f"{path} contains a NUL character")
+        parser.read_string(text, source=str(path))
+    except FileNotFoundError:
+        return parser
+    except configparser.DuplicateOptionError as error:
+        raise UnfitError(
+            f"{path}, line {error.lineno}: {error.option} is set twice"
+        ) from error
+    except (configparser.Error, UnicodeDecodeError) as error:
+        reason = " ".join(str(error).split())
+        raise UnfitError(f"cannot read the settings in {path}: {reason}") from error
+    return parser
+
+
+def read_settings(path: Path) -> Settings:
+    """Read and check the user's settings file.
+
+    Args:
+        path: The settings file; it may be missing.
+
+    Returns:
+        The settings.
+
+    Raises:
+        UnfitError: When the file is not a valid INI file, or has an unknown
+            section or setting, or a value that is not accepted.
+        OSError: When the file exists but cannot be read.
+    """
+    parser = parse_settings_file(path)
+    settings = Settings()
+    for section in parser.sections():
+        known = SETTING_PARSERS.get(section)
+        if known is None:
+            raise UnfitError(
+                f"{path}: unknown section [{section}]; "
+                f"known: {', '.join(f'[{name}]' for name in SETTING_PARSERS)}"
+            )
+        for name, value in parser.items(section):
+            if name not in known:
+                raise UnfitError(
+                    f"{path}: unknown setting {name} in [{section}]; "
+                    f"known: {', '.join(known)}"
+                )
+            try:
+                setattr(settings, name.replace("-", "_"), known[name](value))
+            except argparse.ArgumentTypeError as error:
+                raise UnfitError(f"{path}: {name}: {error}") from error
+    return settings
+
+
+def apply_settings(args: argparse.Namespace, settings: Settings) -> None:
+    """Fill in what the command line leaves open.
+
+    The command line goes first, then the environment, then the settings
+    file, then the built-in default.
+
+    Args:
+        args: The parsed command line, changed in place.
+        settings: The user's settings.
+
+    Raises:
+        UnfitError: When the Wine of the settings file is needed but is not an
+            executable file.
+    """
+    if args.dest is None and not (args.finish or args.list or args.check):
+        games_dir = settings.games_dir or Path.home() / "Games"
+        pack_dir = args.pack_dir.expanduser().resolve()
+        args.dest = games_dir / derive_dest_name(pack_dir)
+    if args.max_memory is None:
+        args.max_memory = settings.max_memory
+    if (
+        settings.wine is not None
+        and args.wine is None
+        and not args.check
+        and not os.environ.get("UNFIT_WINE")
+    ):
+        if pick_wine([settings.wine]) is None:
+            raise UnfitError(
+                f"{CONFIG_DIR / SETTINGS_NAME}: wine is not an executable file: "
+                f"{settings.wine}"
+            )
+        args.wine = settings.wine
+
+
 # --- sandbox -------------------------------------------------------------------
 
 SANDBOX_MARKER = "UNFIT_SANDBOXED"
@@ -7392,11 +7555,7 @@ def sandbox_paths(args: argparse.Namespace) -> SandboxPaths:
             destination and the pack contain each other.
     """
     pack_dir = args.pack_dir.expanduser().resolve()
-    dest: Path | None = None
-    if args.dest is not None:
-        dest = args.dest.expanduser().resolve()
-    elif not args.finish and not args.list:
-        dest = (Path.home() / "Games" / derive_dest_name(pack_dir)).resolve()
+    dest = None if args.dest is None else args.dest.expanduser().resolve()
     if dest is not None:
         check_separate(pack_dir, dest)
     return SandboxPaths(
@@ -7421,7 +7580,7 @@ def inner_arguments(args: argparse.Namespace, paths: SandboxPaths) -> list[str]:
         Arguments for :func:`main`.
     """
     arguments = [str(paths.pack_dir)]
-    if args.dest is not None or not (args.finish or args.list):
+    if paths.dest is not None:
         arguments += ["--dest", str(paths.dest)]
     arguments += ["--wine", str(paths.wine), "--extractor", str(paths.extractor)]
     if args.max_memory is not None:
@@ -7846,6 +8005,10 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         description=(
             "Verify and unpack FitGirl and DODI repacks on Linux and macOS (via Wine)."
         ),
+        epilog=(
+            "Defaults for some options can be set in "
+            f"{str(CONFIG_DIR / SETTINGS_NAME).replace('%', '%%')}; see the README."
+        ),
     )
     parser.add_argument(
         "pack_dir",
@@ -7961,6 +8124,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     bar = ProgressBar(enabled=not args.no_progress and sys.stderr.isatty())
 
     try:
+        # The unfit outside the sandbox passes the settings on as arguments.
+        inside = bool(os.environ.get(SANDBOX_MARKER))
+        settings = Settings() if inside else read_settings(CONFIG_DIR / SETTINGS_NAME)
+        apply_settings(args, settings)
         sandboxed = run_sandboxed(args)
         if sandboxed is not None:
             return sandboxed
@@ -7994,11 +8161,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 pack, tools, log_path, verbose=args.verbose, echo=not args.quiet
             )
 
-        dest = (
-            (args.dest or (Path.home() / "Games" / derive_dest_name(pack.pack_dir)))
-            .expanduser()
-            .resolve()
-        )
+        dest = args.dest.expanduser().resolve()
         check_windows_ansi(dest)
         options = RunOptions(
             dest=dest,
