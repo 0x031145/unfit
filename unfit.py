@@ -7306,11 +7306,12 @@ def run_finish(dest: Path, wine: Path, bar: ProgressBar, steps: FinishSteps) -> 
 
 @dataclasses.dataclass(slots=True)
 class Settings:
-    """The user's settings file; a setting it does not have is None."""
+    """The user's settings file; a setting it does not have keeps its default."""
 
     games_dir: Path | None = None
     max_memory: int | None = None
     wine: Path | None = None
+    after_unpack: Sequence[str] = ()
 
 
 def parse_full_path(value: str) -> Path:
@@ -7337,6 +7338,30 @@ def parse_full_path(value: str) -> Path:
     return path
 
 
+def parse_commands(value: str) -> list[str]:
+    """Read a setting that holds shell commands, one per line.
+
+    Args:
+        value: The setting, with the lines indented below its name joined.
+
+    Returns:
+        The commands, without empty lines.
+
+    Raises:
+        argparse.ArgumentTypeError: When a line ends in a backslash. Every line
+            runs on its own, so a command continued on the next line would run
+            in two halves.
+    """
+    commands = [line.strip() for line in value.splitlines() if line.strip()]
+    for command in commands:
+        if command.endswith("\\"):
+            raise argparse.ArgumentTypeError(
+                f"{command!r} ends in a backslash, but a command cannot continue on "
+                "the next line; put it on one line or in a script"
+            )
+    return commands
+
+
 # Every known setting by section. Its field in Settings has the same name, with
 # underscores; a parser raises ArgumentTypeError for a value it does not accept.
 SETTING_PARSERS: Mapping[str, Mapping[str, Callable[[str], object]]] = {
@@ -7345,6 +7370,7 @@ SETTING_PARSERS: Mapping[str, Mapping[str, Callable[[str], object]]] = {
         "max-memory": parse_max_memory,
         "wine": parse_full_path,
     },
+    "hooks": {"after-unpack": parse_commands},
 }
 
 
@@ -7371,8 +7397,13 @@ def parse_settings_file(path: Path) -> configparser.ConfigParser:
     except FileNotFoundError:
         return parser
     except configparser.DuplicateOptionError as error:
+        hint = (
+            "; put the commands below one after-unpack =, each on an indented line"
+            if error.option == "after-unpack"
+            else ""
+        )
         raise UnfitError(
-            f"{path}, line {error.lineno}: {error.option} is set twice"
+            f"{path}, line {error.lineno}: {error.option} is set twice{hint}"
         ) from error
     except (configparser.Error, UnicodeDecodeError) as error:
         reason = " ".join(str(error).split())
@@ -7448,6 +7479,165 @@ def apply_settings(args: argparse.Namespace, settings: Settings) -> None:
                 f"{settings.wine}"
             )
         args.wine = settings.wine
+    if args.no_after_unpack or args.list or args.check:
+        args.after_unpack = []
+    elif args.after_unpack is None:
+        args.after_unpack = list(settings.after_unpack)
+
+
+# --- after-unpack commands -----------------------------------------------------
+
+AFTER_UNPACK_FAILED = 3
+
+
+def after_unpack_environment(pack_dir: Path, dest: Path | None) -> dict[str, str]:
+    """Return the environment of the after-unpack commands.
+
+    The folders are passed as variables and never put into a command, since
+    the shell would run whatever the name of a pack contains.
+
+    Args:
+        pack_dir: The command line's folder: the pack, or the unpacked game
+            when there is no ``dest``.
+        dest: The destination, if given.
+
+    Returns:
+        The current environment with ``UNFIT_DEST`` and, if there is a pack,
+        ``UNFIT_PACK``.
+    """
+    environment = dict(os.environ)
+    environment.pop("UNFIT_PACK", None)
+    environment["UNFIT_DEST"] = str(dest or pack_dir)
+    if dest is not None:
+        environment["UNFIT_PACK"] = str(pack_dir)
+    return environment
+
+
+def process_tree(pid: int) -> list[int]:
+    """List a process and everything it started that still runs.
+
+    Args:
+        pid: The process.
+
+    Returns:
+        The process IDs, parents first; only ``pid`` when ``ps`` does not work.
+    """
+    try:
+        listing = subprocess.run(
+            ["ps", "-A", "-o", "pid=", "-o", "ppid="],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    except (OSError, subprocess.CalledProcessError) as error:
+        LOGGER.warning("cannot list the processes of a command: %s", error)
+        return [pid]
+    children: dict[int, list[int]] = {}
+    for line in listing.splitlines():
+        child, parent = line.split()
+        children.setdefault(int(parent), []).append(int(child))
+    tree = [pid]
+    for member in tree:
+        tree.extend(children.get(member, ()))
+    return tree
+
+
+def run_user_command(command: str, environment: Mapping[str, str]) -> int:
+    """Run one shell command of the user in the game folder.
+
+    It stays in unfit's process group, so it can read from the terminal and
+    gets Ctrl+C from it. Other signals reach only unfit, which passes them on
+    to all the command started. Either way this waits for the shell, which is
+    the command itself when the line holds just one; what else a longer line
+    started can still be cleaning up by then.
+
+    Args:
+        command: The command.
+        environment: See :func:`after_unpack_environment`.
+
+    Returns:
+        Its exit code, negative for the signal that ended it.
+
+    Raises:
+        KeyboardInterrupt: When unfit was interrupted in the meantime.
+        OSError: When the shell cannot start in the game folder.
+    """
+    started: list[int] = []
+    received: list[int] = []
+
+    def pass_on(number: int, frame: object) -> None:
+        received.append(number)
+        if number != signal.SIGINT and started:
+            for member in process_tree(started[0]):
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.kill(member, number)
+
+    previous = {number: signal.getsignal(number) for number in SANDBOX_SIGNALS}
+    try:
+        for number in SANDBOX_SIGNALS:
+            signal.signal(number, pass_on)
+        with subprocess.Popen(
+            ["/bin/sh", "-c", command], cwd=environment["UNFIT_DEST"], env=environment
+        ) as process:
+            started.append(process.pid)
+            for missed in received[-1:]:
+                pass_on(missed, None)
+            code = process.wait()
+            started.clear()
+    finally:
+        for number, handler in previous.items():
+            signal.signal(number, handler)
+    if received:
+        raise KeyboardInterrupt
+    return code
+
+
+def run_after_unpack(args: argparse.Namespace) -> int:
+    """Run the user's own commands on a game that unpacked well.
+
+    They come from the command line or the settings file, never from the
+    pack, so they go to the shell, and run outside the sandbox. The first
+    command that fails stops the ones after it.
+
+    Args:
+        args: The command line, after :func:`apply_settings`.
+
+    Returns:
+        0 when every command succeeded, 130 when interrupted, else
+        ``AFTER_UNPACK_FAILED``.
+    """
+    if args.dry_run:
+        for command in args.after_unpack:
+            print(f"would run after unpacking: {command}")
+        return 0
+    pack_dir = args.pack_dir.expanduser().resolve()
+    dest = None if args.dest is None else args.dest.expanduser().resolve()
+    environment = after_unpack_environment(pack_dir, dest)
+    for command in args.after_unpack:
+        print(f"running after-unpack command: {command}", flush=True)
+        try:
+            code = run_user_command(command, environment)
+        except KeyboardInterrupt:
+            LOGGER.error(
+                "interrupted: the game is unpacked, but this after-unpack command "
+                "was stopped: %s",
+                command,
+            )
+            return 130
+        except OSError as error:
+            LOGGER.error("failed: cannot start after-unpack command: %s", error)
+            return AFTER_UNPACK_FAILED
+        if code != 0:
+            how = f"exited with {code}" if code > 0 else f"was ended by signal {-code}"
+            LOGGER.error(
+                "failed: the game is unpacked, but this after-unpack command %s: %s",
+                how,
+                command,
+            )
+            return AFTER_UNPACK_FAILED
+    print(f"done: {len(args.after_unpack)} after-unpack command(s) succeeded")
+    return 0
 
 
 # --- sandbox -------------------------------------------------------------------
@@ -8074,6 +8264,21 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
             f"an amount (8G); default {DEFAULT_MAX_MEMORY}%"
         ),
     )
+    after_unpack = parser.add_mutually_exclusive_group()
+    after_unpack.add_argument(
+        "--after-unpack",
+        action="append",
+        metavar="COMMAND",
+        help=(
+            "shell command to run in the game folder after a successful run, "
+            "instead of those in the settings file; can be repeated"
+        ),
+    )
+    after_unpack.add_argument(
+        "--no-after-unpack",
+        action="store_true",
+        help="do not run the after-unpack commands of the settings file",
+    )
     parser.add_argument("--extractor", type=Path, help="path to fitgirl-extractor.exe")
     parser.add_argument("--wine", type=Path, help="path to a wine binary")
     parser.add_argument(
@@ -8109,6 +8314,77 @@ def configure_logging() -> None:
     )
 
 
+def run_mode(args: argparse.Namespace, bar: ProgressBar) -> int:
+    """Do what the command line asks for, in the sandbox where possible.
+
+    Args:
+        args: The command line, after :func:`apply_settings`.
+        bar: Progress renderer.
+
+    Returns:
+        0 success, 1 verification or extraction failure; from a sandboxed
+        run, any exit code of :func:`main`.
+
+    Raises:
+        UnfitError: For problems the user has to act on.
+        OSError: When a file or folder cannot be read or written.
+    """
+    sandboxed = run_sandboxed(args)
+    if sandboxed is not None:
+        return sandboxed
+    if args.finish:
+        source = args.pack_dir.expanduser().resolve()
+        if args.dest is None:
+            finish_dir, setup = source, None
+        else:
+            finish_dir, setup = args.dest.expanduser().resolve(), find_setup(source)
+            check_separate(source, finish_dir)
+        return run_finish(
+            finish_dir,
+            detect_wine(args.wine),
+            bar,
+            FinishSteps(
+                setup=setup,
+                post_install=not args.no_post_install,
+                verify=not args.skip_verify,
+                extractor=functools.partial(ensure_extractor, args.extractor),
+            ),
+        )
+    pack = find_pack_files(args.pack_dir.expanduser().resolve())
+    if args.check:
+        return run_check(pack, bar)
+
+    tools = Toolchain(detect_wine(args.wine), ensure_extractor(args.extractor))
+    log_path = log_path_for(pack)
+    check_windows_ansi(extractor_dir(pack))
+    if args.list:
+        return run_list(
+            pack, tools, log_path, verbose=args.verbose, echo=not args.quiet
+        )
+
+    dest = args.dest.expanduser().resolve()
+    check_windows_ansi(dest)
+    options = RunOptions(
+        dest=dest,
+        log_path=log_path,
+        skip_md5=args.skip_md5,
+        skip_verify=args.skip_verify,
+        skip_post_install=args.no_post_install,
+        allow_partial=args.allow_partial,
+        verbose=args.verbose,
+        echo=not args.quiet,
+        overwrite=args.overwrite,
+        max_memory=args.max_memory or default_max_memory(),
+    )
+    if args.dry_run:
+        check_separate(pack.pack_dir, dest)
+        print_dry_run(pack, tools, dest, options)
+        return 0
+
+    check_destination(pack.pack_dir, dest, overwrite=args.overwrite)
+    return run_extract(pack, tools, options, bar)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Entry point.
 
@@ -8117,7 +8393,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     Returns:
         Process exit code: 0 success, 1 verification or extraction failure,
-        2 environment or usage error, 130 interrupted.
+        2 environment or usage error, 3 failed after-unpack command, 130
+        interrupted.
     """
     configure_logging()
     args = parse_args(argv)
@@ -8128,60 +8405,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         inside = bool(os.environ.get(SANDBOX_MARKER))
         settings = Settings() if inside else read_settings(CONFIG_DIR / SETTINGS_NAME)
         apply_settings(args, settings)
-        sandboxed = run_sandboxed(args)
-        if sandboxed is not None:
-            return sandboxed
-        if args.finish:
-            source = args.pack_dir.expanduser().resolve()
-            if args.dest is None:
-                finish_dir, setup = source, None
-            else:
-                finish_dir, setup = args.dest.expanduser().resolve(), find_setup(source)
-                check_separate(source, finish_dir)
-            return run_finish(
-                finish_dir,
-                detect_wine(args.wine),
-                bar,
-                FinishSteps(
-                    setup=setup,
-                    post_install=not args.no_post_install,
-                    verify=not args.skip_verify,
-                    extractor=functools.partial(ensure_extractor, args.extractor),
-                ),
-            )
-        pack = find_pack_files(args.pack_dir.expanduser().resolve())
-        if args.check:
-            return run_check(pack, bar)
-
-        tools = Toolchain(detect_wine(args.wine), ensure_extractor(args.extractor))
-        log_path = log_path_for(pack)
-        check_windows_ansi(extractor_dir(pack))
-        if args.list:
-            return run_list(
-                pack, tools, log_path, verbose=args.verbose, echo=not args.quiet
-            )
-
-        dest = args.dest.expanduser().resolve()
-        check_windows_ansi(dest)
-        options = RunOptions(
-            dest=dest,
-            log_path=log_path,
-            skip_md5=args.skip_md5,
-            skip_verify=args.skip_verify,
-            skip_post_install=args.no_post_install,
-            allow_partial=args.allow_partial,
-            verbose=args.verbose,
-            echo=not args.quiet,
-            overwrite=args.overwrite,
-            max_memory=args.max_memory or default_max_memory(),
-        )
-        if args.dry_run:
-            check_separate(pack.pack_dir, dest)
-            print_dry_run(pack, tools, dest, options)
-            return 0
-
-        check_destination(pack.pack_dir, dest, overwrite=args.overwrite)
-        return run_extract(pack, tools, options, bar)
+        code = run_mode(args, bar)
+        if code == 0 and args.after_unpack:
+            return run_after_unpack(args)
+        return code
     except (UnfitError, OSError) as error:
         LOGGER.error("%s", error)
         return 2

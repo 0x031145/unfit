@@ -48,6 +48,10 @@ programs it ships. Keep these properties:
 - Never hand a pack's commands to `cmd.exe` or a shell. Scripts are parsed,
   each command is checked against a fixed list, and anything unknown stops
   the replay before anything runs.
+- The after-unpack commands are the exception: they come from the user's
+  settings file or command line, and run in a shell outside the sandbox.
+  Nothing from a pack, such as its name, may be put into them; pass it as an
+  environment variable.
 - Every path a script names must stay inside the game folder, links
   included (`contained`, `check_script_path`); reject absolute paths, `..`,
   and Inno constants where a file is expected.

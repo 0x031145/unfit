@@ -170,6 +170,8 @@ def test_the_settings_file_reaches_the_run_inside(
     monkeypatch.setenv("UNFIT_TEST_SECRET", str(config_dir / unfit.SETTINGS_NAME))
     (config_dir / unfit.SETTINGS_NAME).write_text(
         f"[defaults]\ngames-dir = {sandbox / 'games'}\nwine = {make_wine(FAKE_WINE)}\n"
+        "[hooks]\n"
+        'after-unpack = ls "$UNFIT_TEST_SECRET" >> after-unpack.txt\n'
     )
 
     code = unfit.main([str(pack), "--extractor", str(extractor_stub), "--no-progress"])
@@ -178,6 +180,8 @@ def test_the_settings_file_reaches_the_run_inside(
     assert code == 0
     assert (dest / "payload.bin").read_bytes() == b"game data"
     assert json.loads((dest / "report.json").read_text())["secret_visible"] is False
+    seen = (dest / "after-unpack.txt").read_text()
+    assert seen == f"{config_dir / unfit.SETTINGS_NAME}\n", "once, and outside"
 
 
 @pytest.mark.real_sandbox

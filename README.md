@@ -44,6 +44,7 @@ with every file intact.**
 - [Installation](#installation)
 - [Usage](#usage)
 - [Settings file](#settings-file)
+- [After-unpack commands](#after-unpack-commands)
 - [Memory and priority](#memory-and-priority)
 - [Sandbox](#sandbox)
 - [How it works](#how-it-works)
@@ -96,6 +97,8 @@ end you know whether every file is right.
   choose](#memory-and-priority), at the lowest CPU and disk priority.
 - Runs the pack's Windows programs in a [bubblewrap sandbox](#sandbox) on
   Linux.
+- Runs [your own commands](#after-unpack-commands) on the finished game, such
+  as a virus scan.
 
 ## Requirements
 
@@ -229,6 +232,8 @@ and the last line then says `needed a retry`.
 | `--overwrite` | allow a non-empty destination; what was already there is never cleaned up as installer leftovers |
 | `--allow-partial` | skip damaged or missing required volumes instead of aborting (missing optional volumes are always skipped) |
 | `--max-memory LIMIT` | most memory the whole run may use: a share of the RAM (`60%`) or an amount (`8G`); default `75%`, see [Memory and priority](#memory-and-priority) |
+| `--after-unpack COMMAND` | run a shell command in the game folder after a successful run, instead of those in the settings file; can be repeated, see [After-unpack commands](#after-unpack-commands) |
+| `--no-after-unpack` | do not run the after-unpack commands of the settings file |
 | `--extractor PATH` | use another `fitgirl-extractor.exe` |
 | `--wine PATH` | use another Wine binary |
 | `--no-sandbox` | run without the bubblewrap sandbox, and without the warning where there is none |
@@ -266,6 +271,7 @@ and the last line then says `needed a retry`.
 | `0` | success, including repaired layouts |
 | `1` | a volume or file failed verification, or unpacking failed |
 | `2` | environment or usage error, e.g. a missing tool or a mistake in the settings file |
+| `3` | the game unpacked fine, but an [after-unpack command](#after-unpack-commands) failed |
 | `130` | interrupted |
 
 ## Settings file
@@ -288,6 +294,9 @@ wine = ~/wine/bin/wine
 | `max-memory` | like `--max-memory` |
 | `wine` | like `--wine` |
 
+A `[hooks]` section holds the
+[after-unpack commands](#after-unpack-commands).
+
 Paths are full paths or start with `~`. The command line goes first, then
 the [environment variables](#environment-variables), then the settings file.
 Comments go on a line of their own, starting with `#` or `;`.
@@ -295,6 +304,48 @@ Comments go on a line of their own, starting with `#` or `;`.
 An unknown section or setting, or a value unfit cannot use, stops the run
 before anything is unpacked. The pack's programs cannot see the file in the
 [sandbox](#sandbox).
+
+## After-unpack commands
+
+unfit can run your own commands when a game is ready, for example a virus
+scan. Put them in the [settings file](#settings-file):
+
+```ini
+[hooks]
+after-unpack = clamscan -r -i --max-filesize=2000M --max-scansize=2000M .
+```
+
+Several commands go below the name, each on an indented line:
+
+```ini
+[hooks]
+after-unpack =
+    clamscan -r -i --max-filesize=2000M --max-scansize=2000M .
+    notify-send "unfit" "Game unpacked and scanned"
+```
+
+`--after-unpack COMMAND` replaces the whole list for one run, and
+`--no-after-unpack` skips it.
+
+- The commands run after a successful unpack or `--finish`, so not when
+  something failed, and not with `--check` or `--list`. `--dry-run` prints
+  them.
+- Each line runs in its own `sh`, in the game folder, which also holds the
+  pack's files: call your own scripts by their full path.
+- `$UNFIT_DEST` is the game folder and `$UNFIT_PACK` the pack folder (not set
+  with `--finish DIR` alone). Put them in double quotes.
+- The first command that fails stops the ones after it, and unfit exits with
+  code `3`. Add `|| true` to a command that may fail.
+- A command cannot continue on the next line with `\`; put a long one in a
+  script.
+- Ctrl+C and `kill` stop the running command with everything it started, and
+  skip the rest. The game stays as it is.
+- They run outside the [sandbox](#sandbox) and the memory limit, with your
+  own rights, at the same low priority as the rest of the run.
+
+ClamAV skips files over 100 MB by default and counts them as clean, hence the
+two limits above. It cannot scan files over 2 GB, so large game archives are
+always skipped.
 
 ## Memory and priority
 
