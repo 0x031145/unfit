@@ -5252,6 +5252,22 @@ def unpack_one_archive(
     return moved
 
 
+def names_path(pattern: PureWindowsPath, path: PureWindowsPath) -> bool:
+    """Tell whether a ``del`` argument names a file, without looking on disk.
+
+    Args:
+        pattern: The argument, with its folder; wildcards only in the name.
+        path: The file.
+
+    Returns:
+        True when it does, without regard to case.
+    """
+    return (
+        pattern.parent == path.parent
+        and wildcard_pattern(pattern.name).fullmatch(path.name) is not None
+    )
+
+
 def shared_input_volumes(
     root: Path, actions: Sequence[InstallerAction]
 ) -> frozenset[str]:
@@ -5260,9 +5276,10 @@ def shared_input_volumes(
     Some packs ship one file per optional volume under the same name (e.g. a
     patch per voice-over language) and apply each right after unpacking its
     volume. The extractor unpacks all volumes up front, so only the last
-    copy is left. A volume counts when the commands that follow it read a
-    file that the commands after another volume read too, and that file is
-    still there (nothing applied yet).
+    copy is left. A volume counts when the commands that follow it read and
+    then delete a file that the commands after another volume read and delete
+    too, and that file is still there (nothing applied yet). A file they only
+    read, such as the one every language is a patch for, is there once.
 
     Args:
         root: Unpacked folder.
@@ -5271,29 +5288,44 @@ def shared_input_volumes(
     Returns:
         Lowercase volume names; empty when there is nothing to redo.
     """
-    reads: dict[str, set[str]] = {}
-    probe_of: dict[str, str] = {}
+    reads: dict[str, set[PureWindowsPath]] = {}
+    deletes: dict[str, set[PureWindowsPath]] = {}
+    probe_of: dict[PureWindowsPath, str] = {}
     current: str | None = None
     for action in actions:
         if isinstance(action, VolumeUnpack):
             current = action.volume.lower()
             reads.setdefault(current, set())
+            deletes.setdefault(current, set())
         elif isinstance(action, (ArchiveUnpack, TempVolumeUnpack)):
             current = None
         elif current is not None and isinstance(action, InstallerCommand):
             folder = PureWindowsPath(action.workdir)
             for probe in chain_probes(action.chain):
-                path = str(folder / probe).lower()
-                reads[current].add(path)
-                probe_of[path] = probe
-    counts = Counter(path for paths in reads.values() for path in paths)
+                reads[current].add(folder / probe)
+                probe_of[folder / probe] = probe
+            deletes[current].update(
+                folder / argument
+                for step in action.chain.steps
+                if step.tool == "del"
+                for argument in step.args
+            )
+    used_up = {
+        volume: {
+            path
+            for path in paths
+            if any(names_path(pattern, path) for pattern in deletes[volume])
+        }
+        for volume, paths in reads.items()
+    }
+    counts = Counter(path for paths in used_up.values() for path in paths)
     shared = {path for path, count in counts.items() if count > 1}
     if not any(
-        matching_files(root, path) or matching_files(root, probe_of[path])
+        matching_files(root, str(path)) or matching_files(root, probe_of[path])
         for path in shared
     ):
         return frozenset()
-    return frozenset(volume for volume, paths in reads.items() if paths & shared)
+    return frozenset(volume for volume, paths in used_up.items() if paths & shared)
 
 
 def batch_steps(script: Path) -> list[tuple[str, Step]]:

@@ -739,8 +739,8 @@ Volumes are the extractor's job, with one exception. Some packs ship one file
 under the same name in several volumes, e.g. an `inner.x5n` patch per
 optional voice-over language, and apply each right after unpacking its
 volume. The extractor unpacks all volumes up front, so only the last copy is
-left. When the commands after two or more volumes read the same file and it
-is still there, unfit unpacks each of those volumes again, the same way as an
+left. When the commands after two or more volumes read and then delete the
+same file and it is still there, unfit unpacks each of those volumes again, the same way as an
 archive, right before its commands. The commands of such a volume that is
 not in the pack are skipped.
 

@@ -1105,6 +1105,29 @@ def test_finish_unpacks_each_voice_volume_before_its_patch(
     assert "3 ok, 0 bad, 0 missing" in output
 
 
+def test_a_file_every_language_patches_is_not_shared_by_their_volumes(
+    tmp_path: Path, fake_wine: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    script: list[str] = []
+    for language in ("eng", "ger"):
+        patch = f" base.pak {language}.x5 {language}.pak&&del {language}.x5"
+        script += [*UNARC, AUDIO, f"{{src}}\\fg-selective-{language}.bin"]
+        script += ["{app}\\temp-fitgirl", AUDIO, "/C ", "{tmp}\\x5.exe", patch, "{cmd}"]
+    pack, dest = make_pack(tmp_path, script), tmp_path / "game"
+    write(dest / "Game/Audio/base.pak", b"base")
+    for language in ("eng", "ger"):
+        write(pack / f"fg-selective-{language}.bin", b"not unpacked again")
+        write(dest / f"{language}.x5", language.encode())
+
+    code = finish(pack, dest, fake_wine)
+    output = capsys.readouterr().out
+
+    assert code == 0, output
+    assert "again into" not in output
+    assert (dest / "Game/Audio/ger.pak").read_bytes() == b"baseger"
+    assert not list(dest.rglob("*.x5")), "no copy of a patch stays behind"
+
+
 def test_a_skipped_voice_volume_is_not_unpacked_again(
     tmp_path: Path,
     fake_wine: Path,
@@ -1139,7 +1162,7 @@ def test_finish_twice_does_not_unpack_the_voices_again(
     output = capsys.readouterr().out
 
     assert code == 0, output
-    assert "again" not in output
+    assert "again into" not in output
     assert "3 ok, 0 bad, 0 missing" in output
 
 
